@@ -1,8 +1,8 @@
 """Load history and T3 freeze matching for the SwiftBar pressure plugin.
 
 record(now, load, ...)  appends one sample per plugin run to a daily CSV.
-summary(now)            the last 48 hours as a timeline (highest load per 20 minutes, each T3 freeze),
-                        and for the last 7 days how often T3 froze under each slow-down condition.
+summary(now)            the last 48 hours as a timeline (highest load and the whole Mac's watts per 20
+                        minutes, each T3 freeze), and for the last 7 days how often T3 froze under each slow-down condition.
 
 T3 logs every time its server is blocked for 2 s or more to event-loop-stalls.ndjson. That log
 rotates, so new entries are copied into this module's own file before they can be lost.
@@ -28,7 +28,9 @@ STALL_LOG = os.path.expanduser("~/.t3/userdata/logs/event-loop-stalls.ndjson")
 #   delay  worst delay since the previous sample, in seconds: the monitor's timer firing late or a tiny
 #          program taking long to start. Rows written before 2026-11-29 have none; for those the delay
 #          is how late the sample itself was (see _delay).
-COLUMNS = ("t", "load", "gap", "mem", "level", "swap", "heat", "delay")
+#   power  watts the whole Mac drew, averaged over the sample (from the charger or the battery, not
+#          counting what charges the battery). Rows written before 2026-12-07 have none.
+COLUMNS = ("t", "load", "gap", "mem", "level", "swap", "heat", "delay", "power")
 
 REPORT_DAYS = 7
 KEEP_DAYS = 8
@@ -38,7 +40,7 @@ SAMPLE_GAP_S = 15      # with no recorded gap, a longer wait between samples mea
 DEFAULT_WEIGHT_S = 5   # time credited to a sample whose gap is unknown and not measurable
 TIMELINE_S = 48 * 3600
 TIMELINE_BUCKET_S = 1200
-SUMMARY_VERSION = 6
+SUMMARY_VERSION = 7
 
 OLD_SAMPLE_S = 5       # before the delay column, a sample was due this long after the previous one
 DELAY_HIGH_S = 5
@@ -58,10 +60,10 @@ CONDITIONS = (
 NO_CONDITION = "Calm (none of these)"
 
 
-def record(now, load, gap=None, mem=None, level=None, swap=None, heat=None, delay=None):
+def record(now, load, gap=None, mem=None, level=None, swap=None, heat=None, delay=None, power=None):
     os.makedirs(DATA_DIR, exist_ok=True)
     fields = ("%d" % now, "%.2f" % load, _field(gap, "%.1f"), _field(mem, "%d"), _field(level, "%d"),
-              _field(swap, "%.2f"), _field(heat, "%d"), _field(delay, "%.2f"))
+              _field(swap, "%.2f"), _field(heat, "%d"), _field(delay, "%.2f"), _field(power, "%.1f"))
     with open(_day_file(now), "a") as f:
         f.write(",".join(fields) + "\n")
 
@@ -201,27 +203,40 @@ def _sample_for(samples, times, t):
 
 
 def _timeline(samples, stalls, now):
-    """The last TIMELINE_S seconds: highest load and worst delay per clock-aligned bucket and per
-    clock minute (None where nothing was recorded), and every T3 freeze as [time, seconds]."""
+    """The last TIMELINE_S seconds per clock-aligned bucket and per clock minute (None where nothing was
+    recorded): the highest load, the worst delay, and the whole Mac's average and highest watts; and
+    every T3 freeze as [time, seconds]."""
     start = now - TIMELINE_S
     first = start - start % TIMELINE_BUCKET_S
     first_minute = start - start % 60
     buckets, minutes = (int((now - first) // TIMELINE_BUCKET_S) + 1), (int((now - first_minute) // 60) + 1)
-    peaks, delays = [None] * buckets, [None] * buckets
-    minute_peaks, minute_delays = [None] * minutes, [None] * minutes
+    peaks, delays, power_peaks = [None] * buckets, [None] * buckets, [None] * buckets
+    minute_peaks, minute_delays, minute_power_peaks = [None] * minutes, [None] * minutes, [None] * minutes
+    power_sums, minute_power_sums = [[0.0, 0] for _ in range(buckets)], [[0.0, 0] for _ in range(minutes)]
     for sample in samples:
-        if start <= sample["t"] <= now:
-            for value, coarse, fine in ((sample["load"], peaks, minute_peaks), (_delay(sample), delays, minute_delays)):
-                if value is None:
-                    continue
-                for values, origin, size in ((coarse, first, TIMELINE_BUCKET_S), (fine, first_minute, 60)):
-                    i = int((sample["t"] - origin) // size)
-                    if values[i] is None or value > values[i]:
-                        values[i] = value
+        if not start <= sample["t"] <= now:
+            continue
+        bucket, minute = int((sample["t"] - first) // TIMELINE_BUCKET_S), int((sample["t"] - first_minute) // 60)
+        for value, coarse, fine in ((sample["load"], peaks, minute_peaks), (_delay(sample), delays, minute_delays),
+                                    (sample["power"], power_peaks, minute_power_peaks)):
+            if value is None:
+                continue
+            for values, i in ((coarse, bucket), (fine, minute)):
+                if values[i] is None or value > values[i]:
+                    values[i] = value
+        if sample["power"] is not None:
+            for sums in (power_sums[bucket], minute_power_sums[minute]):
+                sums[0] += sample["power"]
+                sums[1] += 1
+    powered = [sample for sample in samples if sample["power"] is not None and start <= sample["t"] <= now]
     tidy = lambda values: [None if v is None else round(v, 1 if v < 10 else None) for v in values]  # noqa: E731
+    mean = lambda sums: [round(total / count, 1) if count else None for total, count in sums]  # noqa: E731
     return {"start": start, "end": now, "first_bucket": first, "bucket_s": TIMELINE_BUCKET_S,
-            "peaks": peaks, "delays": tidy(delays),
+            "peaks": peaks, "delays": tidy(delays), "power": mean(power_sums), "power_peaks": tidy(power_peaks),
             "first_minute": first_minute, "minutes": tidy(minute_peaks), "minute_delays": tidy(minute_delays),
+            "minute_power": mean(minute_power_sums), "minute_power_peaks": tidy(minute_power_peaks),
+            "power_mean": round(sum(sample["power"] for sample in powered) / len(powered), 1) if powered else None,
+            "power_since": powered[0]["t"] if powered else None,
             "freezes": [[t, delay_ms / 1000] for t, delay_ms in stalls if start <= t <= now]}
 
 

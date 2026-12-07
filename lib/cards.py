@@ -5,7 +5,9 @@ checks read. assemble() turns every section into one card: its heading, text, no
 (the lines of ▁▂▃ blocks) and drawings (lines `| image=@name`, drawn by the given drawers), inside a
 rounded border. A drawing line with `beside=true` sits on the same row as the line before it, to its
 right. A line with a submenu stays a native menu row after its card, and a card takes its section's
-first click action (href= or bash=), so the whole card is the button.
+first click action (href= or bash=), so the whole card is the button. A card also takes its section's
+first tooltip= and then carries an ⓘ at its top right: macOS shows the tooltip while the pointer rests
+anywhere on the card, since a menu item is one image.
 """
 
 import chart
@@ -20,6 +22,9 @@ BAR_W, BAR_GAP, BAR_H = 6, 1, 14     # pt: one bar per character of a 10-minute 
 BUTTON_H = 22                        # pt: a row that is the card's action, drawn as a button
 DRAWING_GAP = 3                      # pt above and below a drawing
 BESIDE_GAP = 18                      # pt between a row and a drawing beside it
+INFO_D = 13                          # pt: the ⓘ's diameter
+INFO_GAP = 8                         # pt kept clear between the heading and the ⓘ
+INFO_COLOUR = (142, 142, 147)        # readable on both the light and the dark card
 BLOCKS = "▁▂▃▄▅▆▇█"
 ACTION_KEYS = ("href", "bash", "param1", "param2", "param3", "terminal", "webview", "webvieww", "webviewh")
 COLOURS = {True: {"card": (30, 30, 32), "edge": (74, 74, 78), "button": (58, 58, 60), "text": (242, 242, 247)},
@@ -50,7 +55,7 @@ def assemble(lines, drawers, dark):
                 if len(_cache) >= CACHE_SIZE:
                     _cache.clear()
                 _cache[cache_key] = image
-            out.append("| image=%s width=%d height=%d%s" % (image + (_action(card),)))
+            out.append("| image=%s width=%d height=%d%s%s" % (image + (_action(card), _tooltip(card))))
         out += native
     return out
 
@@ -66,15 +71,20 @@ def render(lines, drawers, dark, atlas):
         else:
             items.append(item)
     inner = (WIDTH - 2 * PAD_X) * SCALE
+    info = bool(_tooltip(lines))
     for item in items:
         if item["kind"] == "note":
             item["lines"] = _wrap(item["text"], atlas["note"], inner)
         elif item["kind"] in ("head", "text", "mono"):
-            item["lines"] = [_fit(item["text"], atlas[item["kind"]], inner)]
+            room = (INFO_D + INFO_GAP) * SCALE if info and item is items[0] else 0
+            item["lines"] = [_fit(item["text"], atlas[item["kind"]], inner - room)]
     height = (2 * (MARGIN + PAD_Y)) * SCALE + sum(_height(item, atlas) for item in items)
     canvas = chart.Canvas(WIDTH * SCALE, height, atlas["text"], background=colours["card"])
     _shape(canvas, colours)
     y, left = (MARGIN + PAD_Y) * SCALE, PAD_X * SCALE
+    if info:                                          # centred on the first line
+        first_h = atlas[items[0]["kind"]]["height"] if items[0]["kind"] in atlas else INFO_D * SCALE
+        _info_icon(canvas, (WIDTH - PAD_X - INFO_D / 2) * SCALE, y + first_h / 2, colours["card"])
     for item in items:
         kind = item["kind"]
         if kind in ("head", "text", "note", "mono"):
@@ -118,7 +128,31 @@ def parse(line):
     text, _, params = line.partition(" | ")
     if line.startswith("| "):
         text, params = "", line[2:]
-    return text, dict(part.split("=", 1) for part in params.split() if "=" in part)
+    return text, _params(params)
+
+
+def _params(text):
+    """SwiftBar's parameters: key=value pairs split on spaces, where a value in quotes keeps its spaces.
+    A backslash and the character after it are kept as they are, as SwiftBar keeps them."""
+    params, i = {}, 0
+    while True:
+        while i < len(text) and text[i] in " \t":
+            i += 1
+        equals = text.find("=", i)
+        if i >= len(text) or equals < 0:
+            return params
+        key, i = text[i:equals].strip().lower(), equals + 1
+        if i < len(text) and text[i] in "\"'":
+            quote, start = text[i], i + 1
+            i = start
+            while i < len(text) and text[i] != quote:
+                i += 2 if text[i] == "\\" else 1
+            params[key], i = text[start:i], i + 1
+        else:
+            start = i
+            while i < len(text) and text[i] not in " \t":
+                i += 1
+            params[key] = text[start:i]
 
 
 def _sections(lines):
@@ -154,6 +188,15 @@ def _action(lines):
         params = parse(line)[1]
         if "href" in params or "bash" in params:
             return "".join(" %s=%s" % (key, params[key]) for key in ACTION_KEYS if key in params)
+    return ""
+
+
+def _tooltip(lines):
+    """The first tooltip in the card's lines, as a parameter for the card's own line ("" without one)."""
+    for line in lines:
+        value = parse(line)[1].get("tooltip")
+        if value:
+            return ' tooltip="%s"' % value
     return ""
 
 
@@ -221,6 +264,22 @@ def _height(item, atlas):
     if kind == "button":
         return BUTTON_H * SCALE
     return (item["height"] + 2 * DRAWING_GAP) * SCALE
+
+
+def _info_icon(canvas, cx, cy, card):
+    """An ⓘ centred on (cx, cy) px: an anti-aliased ring with an i inside, over the card colour `card`."""
+    radius, ring = INFO_D * SCALE / 2, 1.2 * SCALE
+    for y in range(int(cy - radius) - 1, int(cy + radius) + 2):
+        for x in range(int(cx - radius) - 1, int(cx + radius) + 2):
+            distance = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) ** 0.5
+            cover = min(1.0, max(0.0, radius + 0.5 - distance)) - min(1.0, max(0.0, radius - ring + 0.5 - distance))
+            if cover > 0 and 0 <= x < canvas.width and 0 <= y < canvas.height:
+                offset = (y * canvas.width + x) * 4
+                canvas.pixels[offset:offset + 4] = bytes(round(c * cover + u * (1 - cover)) for c, u in zip(INFO_COLOUR, card)) + b"\xff"
+    stem = round(1.6 * SCALE)
+    x0 = round(cx - stem / 2)
+    canvas.fill(x0, round(cy - 3.6 * SCALE), x0 + stem, round(cy - 2.0 * SCALE), INFO_COLOUR + (255,))   # the dot
+    canvas.fill(x0, round(cy - 1.0 * SCALE), x0 + stem, round(cy + 3.6 * SCALE), INFO_COLOUR + (255,))   # the stem
 
 
 def _shape(canvas, colours):

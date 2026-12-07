@@ -22,6 +22,9 @@ def check(name, got, want):
     print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "  got %r want %r" % (got, want)))
     return ok
 results = []
+def untip(line):
+    """A SwiftBar line without its tooltip, which the checks of the line's text and colour leave aside."""
+    return line.split(' tooltip="')[0] if isinstance(line, str) else [untip(item) for item in line]
 
 # ---- history with made-up data in a temp folder
 d = tempfile.mkdtemp()
@@ -111,7 +114,7 @@ results += [check("delay: worst of timer and probe in the window", p.worst_delay
             check("without the pill the text still shows", (setattr(p.pill, "render", lambda *a: None), p.header_line(600, 2.4), setattr(p.pill, "render", __import__("importlib").reload(p.pill).render))[1], ":circle.fill: 600 · 2s | sfcolor=%s dropdown=false" % p.ORANGE)]
 lines = p.delay_lines([{"t": 1000.0, "delay": 0.01}, {"t": 1005.0, "delay": 7.0}], 1006.0, 7.0, 0.02, 7.0)
 calm = p.delay_lines([{"t": 1000.0, "delay": 0.01}, {"t": 1005.0, "delay": 0.4}], 1006.0, 0.4, 0.02, 0.4)
-results += [check("dropdown delay line", lines[0], "Delay 7.0 s · running very late | color=%s size=13" % p.RED),
+results += [check("dropdown delay line", untip(lines[0]), "Delay 7.0 s · running very late | color=%s size=13" % p.RED),
             check("dropdown delay footnote", lines[2].split(" | ")[0], "Last 10 min · full bar = 7.0 s · worst 7.0 s · program start 7.0 s · timer 0.0 s late"),
             check("no delay of 1 s in 10 minutes: no footnote", (len(calm), calm[0].split(" | ")[0]), (2, "Delay 0.4 s · on time"))]
 
@@ -129,9 +132,9 @@ charging = {"plugged": True, "charging": True, "full": False, "percent": 78, "ra
 lines = p.power_lines(watt_samples, 1600.0, 54.2, charging)
 def charger_line(watts, battery_w, **state):
     return p.power_lines(watt_samples, 1600.0, watts, dict(charging, battery_w=battery_w, **state))[0].split(" | ")[0]
-results += [check("dropdown charger line: charging, at the battery's own watts", lines[0], "Charger 54 W · charging the battery at 1.1 W · battery 78%% | color=%s size=13" % p.GREEN),
+results += [check("dropdown charger line: charging, at the battery's own watts", untip(lines[0]), "Charger 54 W · charging the battery at 1.1 W · battery 78%% | color=%s size=13" % p.GREEN),
             check("dropdown charger footnote: bar is the charger's rating, then what the Mac uses", lines[2].split(" | ")[0], "Last 10 min · full bar = 65 W charger · peak 58 W · Mac uses 53 W"),
-            check("charger and battery sharing: the split in 5% steps, orange", p.power_lines(watt_samples, 1600.0, 64.0, dict(charging, charging=False, battery_w=-12.0))[0],
+            check("charger and battery sharing: the split in 5% steps, orange", untip(p.power_lines(watt_samples, 1600.0, 64.0, dict(charging, charging=False, battery_w=-12.0))[0]),
                   "Charger 64 W · 85%% from charger, 15%% from battery · battery 78%% | color=%s size=13" % p.ORANGE),
             check("sharing: the Mac uses the charger's and the battery's watts together", p.power_lines(watt_samples, 1600.0, 64.0, dict(charging, charging=False, battery_w=-12.0))[2].split(" | ")[0].endswith("Mac uses 76 W"), True),
             check("sharing: each side shows at least 5%", [charger_line(64.0, -1.2, charging=False), charger_line(2.0, -60.0, charging=False)],
@@ -141,8 +144,12 @@ results += [check("dropdown charger line: charging, at the battery's own watts",
                   ["Charger 8 W · pass-through · battery 78%"] * 2 + ["Charger 30 W · pass-through · battery 78%"] * 2),
             check("no battery figure: no state named", charger_line(30.0, None), "Charger 30 W · battery 78%"),
             check("a charger above its rating: the bar follows the peak", p.power_lines([{"t": 1595.0, "w": 70.0}], 1600.0, 70.0, charging)[2].split(" · ")[1], "full bar = 70 W (peak)"),
-            check("on battery", p.power_lines(watt_samples, 1600.0, 0.0, dict(charging, plugged=False, charging=False, battery_w=-9.84)), ["On battery · 78%% · Mac uses 9.8 W | %s size=13" % p.TEXT]),
-            check("no readings at all", p.power_lines([], 1600.0, None, None), ["Charger unavailable | %s" % p.MUTED])]
+            check("on battery", untip(p.power_lines(watt_samples, 1600.0, 0.0, dict(charging, plugged=False, charging=False, battery_w=-9.84))), ["On battery · 78%% · Mac uses 9.8 W | %s size=13" % p.TEXT]),
+            check("no readings at all", untip(p.power_lines([], 1600.0, None, None)), ["Charger unavailable | %s" % p.MUTED]),
+            check("'Mac uses' follows the whole Mac's watts when known, plugged in and on battery, like the power line", (
+                p.power_lines(watt_samples, 1600.0, 54.2, charging, 20.6)[2].split(" | ")[0].endswith("Mac uses 21 W"),
+                untip(p.power_lines(watt_samples, 1600.0, 0.0, dict(charging, plugged=False, charging=False, battery_w=-9.84), 12.3))[0].split(" | ")[0]),
+                  (True, "On battery · 78% · Mac uses 12 W"))]
 results += [check("SMC request keeps the C layout", (p.ctypes.sizeof(p._SMCKeyData), p._SMCKeyData.info.offset, p._SMCKeyData.result.offset, p._SMCKeyData.data32.offset, p._SMCKeyData.bytes.offset), (80, 28, 40, 44, 48))]
 try:
     real = p.Power()
@@ -166,10 +173,12 @@ results += [check("chip temperature: the hottest key read, placeholders and miss
 class FakePower:
     def __init__(self, watts, battery): self.watts, self.state = list(watts), battery
     def watts_in(self): return self.watts.pop(0) if self.watts else 0.0
+    def system_watts(self): return self.system_w
     def battery(self): return self.state
     def fans(self): return self.fan_list
     def chip_temp(self): return self.temp_c
 FakePower.fan_list = None                                             # unknown unless a test sets it
+FakePower.system_w = None                                             # no system power key unless a test sets it
 FakePower.temp_c = None                                               # no temperature keys unless a test sets it
 
 # ---- the monitor's main loop, one tick at a time, writing into a list
@@ -188,7 +197,8 @@ results += [check("first tick sends one menu and one separator", (len(first), fi
             check("menu has the menu bar line, then the dropdown", (body[0].startswith("| image="), body[1], body[2].startswith("Delay ")), (True, "---", True)),
             check("an unchanged menu is not sent again", unchanged, 2),
             check("a hanging start turns the item red with the delay", (monitor.header, len(sent)), (("%s · 30s" % p.fmt_load(monitor.samples[-1]["load"]), p.RED), 4)),
-            check("one history row queued per reading, with the delay", (monitor.rows.qsize(), sorted(monitor.rows.queue[0][2])), (1, ["delay", "gap", "heat", "level", "mem", "swap"]))]
+            check("one history row queued per reading, with the delay and the watts", (monitor.rows.qsize(), sorted(monitor.rows.queue[0][2])), (1, ["delay", "gap", "heat", "level", "mem", "power", "swap"])),
+            check("without the SMC's system watts, on battery: the battery's watts", (monitor.samples[-1]["mw"], monitor.rows.queue[0][2]["power"]), (5.0, 5.0))]
 monitor.menu_windows = (2, up + 6.5)                                # a submenu was seen open half a second ago
 monitor.sample(time.time(), up + 7); monitor.body = "changed dropdown\n"; monitor.emit(up + 7)
 results += [check("with a submenu open the dropdown is held: nothing is sent", len(sent), 4)]
@@ -288,6 +298,7 @@ results += [check("CPU columns: 6 + 12 columns with a cluster gap, a label row (
                   p.watts_points([{"t": 400.0 - 601, "cw": 9.0}, {"t": 100.0, "cw": 5.0, "gw": 1.0}, {"t": 400.04, "cw": 6.0}], 400.0), [(0.5, 5.0, 1.0), (1.0, 6.0, None)]),
             check("watts plot top: next 10 W above the peak", [core_chart.watts_top(points) for points in ([(0, 53.4, 0.1)], [(0, 50.0, None)], [(0, None, None)])], [60, 60, 10])]
 
+real_thermal_state, p.thermal_state = p.thermal_state, lambda: 1     # heat fair, whatever this Mac's is now
 fanned = p.Monitor(write=[].append, power=FakePower([], charging))
 class FakeCpuPower:
     def latest(self): return 53.04
@@ -300,10 +311,11 @@ fanless = p.Monitor(write=[].append, power=FakePower([], charging))
 fanless.power.fan_list = []
 fanless.memory, fanless.heat = p.memory_stats(), 1
 fanless.tick(time.time(), up)
+p.thermal_state = real_thermal_state
 lines = fanned.body_lines(time.time(), up)                            # the sections the cards are drawn from
 cpu_at = next(i for i, line in enumerate(lines) if line.startswith("CPU load "))
 gpu_at = next(i for i, line in enumerate(lines) if line.startswith("GPU "))
-results += [check("with fans: fans and heat open the dropdown on one line", lines[0], "Fans 4,307 · 4,658 rpm · 60%% of max speed · heat fair | color=%s size=13" % p.ORANGE),
+results += [check("with fans: fans and heat open the dropdown on one line", untip(lines[0]), "Fans 4,307 · 4,658 rpm · 60%% of max speed · heat fair | color=%s size=13" % p.ORANGE),
             check("under the CPU load line: the columns, busy cores with Apple's CPU watts, the watts plot", (lines[cpu_at + 1].startswith("| image=@cores "), lines[cpu_at + 2], lines[cpu_at + 3].startswith("| image=@watts ")),
                   (True, "10 of 18 cores busy (over half the time) · CPU 53 W | size=12 %s" % p.TEXT, True)),
             check("GPU section: watts in the heading, its 10 minutes with its columns beside them, saying macOS gives one figure",
@@ -364,6 +376,80 @@ results += [check("before the first cards: plain rows, the drawings left out", (
             check("once the worker drew cards, the dropdown is the cards", (before.body == before.card_body, before.body.startswith("| image=")), (True, True)),
             check("the dropdown counts as open while its menu window was seen in the last 3 s", [
                 (setattr(before, "menu_windows", (count, at)), before.dropdown_open(10.0))[1] for count, at in ((1, 9.0), (0, 9.5), (1, 6.0))], [True, False, False])]
+
+# ---- the whole Mac's watts: history, chart, card
+pd = tempfile.mkdtemp()
+saved = (h.DATA_DIR, h.STATE_FILE, h.STALLS_FILE, h.STALL_LOG)
+h.DATA_DIR, h.STATE_FILE, h.STALLS_FILE, h.STALL_LOG = pd, pd + "/state.json", pd + "/t3-stalls.csv", pd + "/stalls.ndjson"
+pnow = float(int(time.time()) // B * B + 700)
+P0 = pnow - 3 * 3600 - 700                                           # on a bucket boundary, 3 h ago
+for i in range(240): h.record(P0 + i * 5, 10, gap=5.0, delay=0.01)                     # 20 min without watts (rows from before the column)
+for i in range(240): h.record(P0 + B + i * 5, 10, gap=5.0, delay=0.01, power=20.0 if i % 2 else 30.0)   # 20 min at 20 and 30 W
+h.record(P0 + 2 * B + 30, 10, gap=5.0, delay=0.01, power=95.4)                        # one spike
+h.record(P0 + 2 * B + 35, 10, gap=5.0, delay=0.01, power=5.0)
+report = h.summary(pnow)
+ptl = report["timeline"]
+pb = lambda ts: int((ts - ptl["first_bucket"]) // B)
+pm = lambda ts: int((ts - ptl["first_minute"]) // 60)
+results += [check("power column: none in rows from before it", (ptl["power"][pb(P0 + 10)], ptl["power_peaks"][pb(P0 + 10)]), (None, None)),
+            check("power per bucket: the average and the highest reading", (ptl["power"][pb(P0 + B + 10)], ptl["power_peaks"][pb(P0 + B + 10)]), (25.0, 30.0)),
+            check("power per bucket: a spike lifts the highest, barely the average", (ptl["power"][pb(P0 + 2 * B + 30)], ptl["power_peaks"][pb(P0 + 2 * B + 30)]), (50.2, 95)),
+            check("power per minute: average and highest", (ptl["minute_power"][pm(P0 + B + 2)], ptl["minute_power_peaks"][pm(P0 + B + 2)]), (25.0, 30.0)),
+            check("power over the window: the mean of every reading, and the first one's time", (ptl["power_mean"], ptl["power_since"]), (round((240 * 25.0 + 100.4) / 242, 1), P0 + B)),
+            check("power arrays line up with the load arrays", (len(ptl["power"]), len(ptl["minute_power"])), (len(ptl["peaks"]), len(ptl["minutes"]))),
+            check("power scale: the first step at or above the peak", [chart.power_top(v) for v in ([None], [9.9], [10.0], [31], [95], [None, 140.2], [999])], [10, 10, 10, 40, 100, 150, 400])]
+ppage = chart.page(ptl, 150, 400, 1, 5)
+pdata = json.loads(ppage[ppage.index("const D = ") + 10:ppage.index(";\nconst RANGES")])
+results += [check("the page carries the minute watts", (pdata["power"] == ptl["minute_power"], pdata["powerPeaks"] == ptl["minute_power_peaks"], pdata["powerSteps"][0]), (True, True, 10))]
+empty_power = dict(ptl, power=[None] * len(ptl["power"]), power_peaks=[None] * len(ptl["power"]))
+results += [check("the power chart draws its bars, and an empty one only its frame", (
+                drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, ptl)) > drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, empty_power)) + 500,
+                drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, empty_power, dark=False)) > 0), (True, True))]
+card = p.power_use_lines(ptl, 21.24)
+since_text = time.strftime("%a %d %b %H:%M", time.localtime(P0 + B)).replace(" 0", " ")
+results += [check("power line: the watts now, the 48 h average and peak, and since when they are recorded", card[0],
+                  "Power use 21 W now · average %s · peak 95 W · since %s | size=12 %s" % (p.fmt_watts(ptl["power_mean"]), since_text, p.TEXT)),
+            check("power chart: a drawing of its own size, with no click action of its own", (card[1].startswith("| image=@power "), "height=%d" % chart.POWER_HEIGHT in card[1], "href" in card[1]), (True, True, False)),
+            check("power line: no 'since' once the readings fill the 48 hours", p.power_use_lines(dict(ptl, power_since=ptl["start"] + 60), 21.24)[0].split(" | ")[0].endswith(" · peak 95 W"), True),
+            check("power line: nothing on a Mac with no reading; 'nothing recorded yet' before the first row is in the history", (
+                p.power_use_lines(dict(empty_power, power_mean=None, power_since=None), None), p.power_use_lines(dict(empty_power, power_mean=None, power_since=None), 9.0)[0].split(" | ")[0]),
+                  ([], "Power use 9.0 W now · nothing recorded yet")),
+            check("timeline card: load chart, power line and chart, a one-line note, then the freezes submenu", [line.split(" ")[0] if not line.startswith("| image=") else line.split()[1] for line in p.timeline_lines(report, 21.24)[:6]],
+                  ["Last", "image=@chart", "Power", "image=@power", "Bars:", "When"]),
+            check("timeline card without watts: the note explains the delay line as before", p.timeline_lines(dict(report, timeline=dict(empty_power, power_mean=None, power_since=None)), None)[2].split(" | ")[0],
+                  "Bars: highest load per 20 min · line above them: delay of 1 s or more · ▼ T3 froze 5 s or more"),
+            check("the whole Mac's watts: the SMC's reading, else charger less battery charging, else the battery's", [
+                p.mac_watts(21.0, 54.0, {"battery_w": 33.0}), p.mac_watts(None, 54.0, {"battery_w": 33.0}), p.mac_watts(None, 0.0, {"battery_w": -9.5}),
+                p.mac_watts(None, 54.0, None), p.mac_watts(None, None, {"battery_w": None})], [21.0, 21.0, 9.5, None, None])]
+h.DATA_DIR, h.STATE_FILE, h.STALLS_FILE, h.STALL_LOG = saved
+
+metered = p.Monitor(write=[].append, power=FakePower([54.0] * 6, charging))
+metered.power.system_w = 20.6
+metered.memory, metered.heat = p.memory_stats(), 1
+for second in range(6): metered.tick(time.time(), up + second)
+results += [check("the SMC's system watts are averaged per reading and queued for the history", (metered.samples[-1]["mw"], metered.rows.queue[-1][2]["power"]), (20.6, 20.6))]
+metered.report = report
+mlines = metered.body_lines(time.time(), up + 6)
+starts = [line.split(" ")[0] for line in mlines]
+results += [check("in the dropdown the power line sits in the 48-hour card, under the load chart", (
+                mlines[starts.index("Power") - 1].startswith("| image=@chart "), starts.index("Last") < starts.index("Power") < starts.index("When") < starts.index("Charger")), (True, True))]
+
+# ---- tooltips: an ⓘ on every card, the explanation when the pointer rests on it
+heads = [line for line in mlines if line != "---" and (mlines.index(line) == 0 or mlines[mlines.index(line) - 1] == "---")]
+results += [check("every section's first line carries a tooltip", [line.split(" | ")[0][:20] for line in heads if ' tooltip="' not in line], []),
+            check("tooltips have no double quote inside and break lines with \\n", all(line.split(' tooltip="', 1)[1].count('"') == 1 and "\\n" in line for line in heads), True),
+            check("the CPU tooltip names this Mac's cores", "This Mac has %d cores" % metered.cores in next(line for line in heads if line.startswith("CPU load")), True),
+            check("quoted parameters keep their spaces and their \\n, as SwiftBar reads them", cards.parse('Text | color=#1 tooltip="a b\\nc · d" size=11 x=\'e f\''),
+                  ("Text", {"color": "#1", "tooltip": "a b\\nc · d", "size": "11", "x": "e f"})),
+            check("an unclosed quote runs to the end of the line", cards.parse('T | tooltip="a b'), ("T", {"tooltip": "a b"}))]
+tipped = cards.assemble(["Delay 0.1 s · on time | color=#30d158 size=13" + p.tip("What it is\nHow it works"), "note | size=11"], {}, True)
+plain_card = cards.assemble(["Delay 0.1 s · on time | color=#30d158 size=13", "note | size=11"], {}, True)
+results += [check("a card takes its first line's tooltip, as SwiftBar reads it", cards.parse(tipped[0])[1].get("tooltip"), "What it is\\nHow it works"),
+            check("a card without a tooltip has none", "tooltip" in cards.parse(plain_card[0])[1], False)]
+icon_card = cards.render(["Delay | size=13" + p.tip("x")], {}, True, atlas)
+bare_card = cards.render(["Delay | size=13"], {}, True, atlas)
+results += [check("the ⓘ is drawn on a card with a tooltip only, at the same size", (icon_card[0] != bare_card[0], icon_card[1:] == bare_card[1:]), (True, True)),
+            check("a long heading stops before the ⓘ", cards.render(["W" * 200 + " | size=13" + p.tip("x")], {}, True, atlas) != cards.render(["W" * 200 + " | size=13"], {}, True, atlas), True)]
 
 # ---- formatting
 results += [check("swap rate over the window", p.swap_rate([{"up": 0, "sw": 0}, {"up": 40, "sw": 100e6}, {"up": 100, "sw": 400e6}], 60), 5.0),

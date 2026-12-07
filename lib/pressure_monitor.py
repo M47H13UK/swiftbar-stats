@@ -9,6 +9,8 @@ Delay  = how late quick things run right now: the slower of this monitor's own 1
          the time a tiny program takes to start, over the last 15 seconds. The menu bar colour.
 Swap, heat = the two causes of slowness that load cannot see.
 Charger = watts coming in from the charger, averaged over SAMPLE_S, written after the load while plugged in.
+Power  = watts the whole Mac draws (the SMC's system power reading), averaged over SAMPLE_S and kept in
+         the history for the 48-hour power chart (lib/chart.py draw_power).
 Cores  = each core's use and the CPU and GPU watts (lib/cores.py), drawn as columns (lib/core_chart.py).
          CPU watts are Apple's powermetrics figure, through a sudoers rule for that one command.
 Fans   = each fan's speed against its highest and the heat state, on a Mac that has fans: the first line.
@@ -80,7 +82,7 @@ EXIT_NO_READER = 75      # SwiftBar is gone: the supervisor script must not star
 STATE_DIR = os.path.expanduser("~/Library/Caches/swiftbar-pressure")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 CHART_PAGE = os.path.join(history.DATA_DIR, "chart.html")   # the timeline with a pointer readout
-CHART_PAGE_SIZE = (640, 344)   # pt: wide enough for one bar per 5 minutes over 48 hours
+CHART_PAGE_SIZE = (640, 476)   # pt: wide enough for one bar per 5 minutes over 48 hours; load above power
 
 GREEN, YELLOW, ORANGE, RED = "#30d158", "#ffd60a", "#ff9f0a", "#ff453a"
 SEVERITY = [GREEN, YELLOW, ORANGE, RED]
@@ -99,6 +101,69 @@ CARDS_CLOSED_S = 15      # the cards are redrawn every SAMPLE_S while the dropdo
 MEMORY_LEVELS = {1: ("normal", GREEN), 2: ("warning", YELLOW), 4: ("critical", RED)}
 HEAT_STATES = {0: ("nominal", GREEN, ""), 1: ("fair", GREEN, ""),
                2: ("serious", ORANGE, " · CPU may be slowed"), 3: ("critical", RED, " · CPU slowed")}
+
+# What each card's ⓘ explains: SwiftBar shows the text while the pointer rests on the card.
+FANS_TIP = """Fans: how fast each fan spins (rpm), and the fastest one as a share of its top speed.
+Read from the Mac's system controller (SMC) every 5 seconds.
+Heat is macOS's own thermal state. Nominal and fair are normal;
+at serious or critical macOS slows the CPU to cool it down.
+Green under 40% of top speed · yellow from 40% · orange from 60% · red from 80%."""
+DELAY_TIP = """Delay: how late the Mac runs small, quick jobs right now.
+It is the slowness you feel: typing lag, clicks that take a moment to land.
+Measured two ways: how late a 1-second timer in this monitor fires,
+and how long a tiny program takes to start (one every 5 seconds).
+The figure is the worst of the last 15 seconds, and it colours the menu bar.
+Green under 1 s · orange from 1 s · red from 5 s, when T3 shows its 'froze' notice.
+Bars: the worst delay in each 20 seconds of the last 10 minutes."""
+CPU_TIP = """CPU load: how many tasks want a CPU core, running or waiting for one,
+averaged over the last minute (the load average macOS keeps). It is the menu bar number.
+This Mac has %d cores: a load of %d keeps every one busy, and above that tasks queue.
+'× cores' is the load divided by the cores; 'waiting' is the load minus the cores.
+Green up to 150 · orange up to 400 · red above (set from experience on this Mac).
+Temperature: the chip's hottest sensor, against 110 °C, near where Apple chips slow down.
+Columns: how busy each core was over the last 5 seconds, fastest cores first.
+CPU W: the processor's watts, Apple's own figure (powermetrics). The line under the
+columns: CPU watts, and GPU watts in purple, over the last 10 minutes.
+Bars: the highest load in each 20 seconds of the last 10 minutes."""
+GPU_TIP = """GPU: the share of time the graphics processor was busy, as its driver reports it.
+macOS gives one figure for all its cores, so every column shows the same height.
+Watts: the energy the GPU used over the last 5 seconds, from macOS's energy counters.
+Green under 70% · orange to 90% · red above.
+Bars: the highest figure in each 20 seconds of the last 10 minutes."""
+TIMELINE_TIP = """Last 48 hours. A gap: the Mac was asleep or off. Click for larger charts with exact times.
+Load bars: the highest CPU load in each 20 minutes, in the menu bar's colours
+(green up to 150, orange up to 400, red above).
+The thin line above them: the delay reached 1 s (orange) or 5 s (red).
+▼ T3 Code froze for 5 s or more · a short tick: a freeze of 2 to 5 s.
+Power use: the watts the whole Mac draws, from the charger or the battery:
+chip, screen, SSD and the rest. Charging the battery is not counted.
+Read from the Mac's system controller (SMC) every second, averaged over 5 seconds,
+and saved on this Mac with the load history (8 days).
+Power bars: the average watts in each 20 minutes; the faint top reaches the highest 5-second reading.
+Average and peak: over the last 48 hours of readings."""
+FREEZES_TIP = """How often T3 Code froze over the last 7 days while each slow-down
+condition held (a long delay, RAM pressure, swapping, heat, high load),
+against how often it froze when none of them held."""
+CHARGER_TIP = """Charger: the watts coming in from the power adapter, read every second.
+Part runs the Mac and part charges the battery; 'Mac uses' is what runs the Mac.
+When the Mac needs more than the charger gives, the battery makes up the rest:
+the card turns orange and says how the work is split.
+Bars: the highest watts in each 20 seconds of the last 10 minutes."""
+BATTERY_TIP = """On battery: the Mac runs on its battery alone.
+'Mac uses' is the watts the whole Mac draws from it, read every second."""
+RAM_TIP = """RAM pressure: how hard macOS is working to find free memory,
+the figure Activity Monitor shows (100 minus the share macOS calls free).
+Colour: macOS's own level: green normal, yellow warning, red critical.
+Swap: memory moved out to the SSD when RAM runs short. 'Swapping' is that traffic
+over the last minute; steady swapping makes the Mac slow.
+Bars: the highest pressure in each 20 seconds of the last 10 minutes."""
+HEAT_TIP = """Heat: macOS's own thermal state. Nominal and fair are normal.
+At serious or critical macOS slows the CPU to cool it down.
+A Mac without fans reaches that sooner under long, heavy work."""
+TOP_TIP = """Top CPU: the programs using the most CPU right now, added up by name
+(×9 means nine processes with that name). 100% is one core fully busy,
+so 400% is four cores. From ps, refreshed every 30 seconds.
+Click to open Activity Monitor."""
 
 
 # ---------- collectors ----------
@@ -332,6 +397,7 @@ class Power:
     SMC_FLOAT = int.from_bytes(b"flt ", "big")
     SMC_UINT8 = int.from_bytes(b"ui8 ", "big")
     WATTS_IN_KEY = "PDTR"    # power delivered by the charger, in watts
+    SYSTEM_POWER_KEY = "PSTR"   # watts the whole Mac draws, from the charger or the battery: charger minus battery charging
     CHIP_TEMP_KEYS = ("TCMb", "TCMz", "TVDM", "TPDX")   # °C: the chip's hottest readings, M5 Pro and M3 (see chip_temp)
     FAN_COUNT_KEY = "FNum"   # then F<n>Ac, the fan's speed now, and F<n>Mx, its highest, in rpm
     CF_SINT64 = 4
@@ -377,6 +443,11 @@ class Power:
     def watts_in(self):
         """Watts the charger delivers right now (0 unplugged), or None if this Mac's SMC has no such reading."""
         return self.smc_float(self.WATTS_IN_KEY)
+
+    def system_watts(self):
+        """Watts the whole Mac draws right now, or None if this Mac's SMC has no such reading. On the M5 Pro it
+        matched the charger's watts minus the battery's charging watts within 1 W (2026-12-07)."""
+        return self.smc_float(self.SYSTEM_POWER_KEY)
 
     def chip_temp(self):
         """°C at the hottest of the chip readings in CHIP_TEMP_KEYS, or None if this Mac has none of them.
@@ -468,6 +539,19 @@ class Power:
 
 # ---------- derived metrics ----------
 
+def mac_watts(system_w, charger_w, battery):
+    """Watts the whole Mac draws: the SMC's own reading, else the charger's watts less what charges the
+    battery (the battery's watts alone on battery). None when neither is known."""
+    if system_w is not None:
+        return system_w
+    flow = (battery or {}).get("battery_w")
+    if flow is None:
+        return None
+    if charger_w is not None and charger_w >= CHARGER_MIN_W:
+        return max(0.0, charger_w - flow)
+    return max(0.0, -flow)
+
+
 def worst_delay(lateness, probes, probe_started, now_up, since_up):
     """The largest delay seen after `since_up`: a late timer, a slow probe, or a probe still running."""
     values = [seconds for up, seconds in lateness if up > since_up]
@@ -551,6 +635,12 @@ def watts_points(samples, now):
     A reading's time is rounded to 0.1 s, so the newest can be stamped just after `now`: it goes at the right edge."""
     return [(min(1.0, 1 - (now - s["t"]) / GRAPH_WINDOW_S), s.get("cw"), s.get("gw"))
             for s in samples if now - s["t"] <= GRAPH_WINDOW_S]
+
+
+def tip(text):
+    """A tooltip parameter: SwiftBar shows `text` while the pointer rests on the line, which for a card is
+    the whole card (cards.py draws an ⓘ on it). SwiftBar turns the two characters \\n into a line break."""
+    return ' tooltip="%s"' % text.replace('"', "'").replace("\n", "\\n")
 
 
 def drawing_line(name, size, extra=""):
@@ -646,7 +736,7 @@ def delay_lines(samples, now, delay, timer, probe):
     colour = delay_color(delay)
     peak = max([s["delay"] for s in samples if s.get("delay") is not None], default=0.0)
     top = max(DELAY_RED_S, peak)
-    lines = ["Delay %s · %s | color=%s size=13" % (fmt_seconds(delay), status, colour),
+    lines = ["Delay %s · %s | color=%s size=13%s" % (fmt_seconds(delay), status, colour, tip(DELAY_TIP)),
              "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "delay", now, top), colour)]
     if max(peak, delay) >= DELAY_ORANGE_S:                    # the breakdown only once a delay was worth a look
         lines.append("Last 10 min · full bar = %s · worst %s · program start %s · timer %s late | size=11 %s" % (
@@ -654,19 +744,22 @@ def delay_lines(samples, now, delay, timer, probe):
     return lines
 
 
-def power_lines(samples, now, watts, battery):
-    """Dropdown section for the charger: the watts in the menu bar, their last 10 minutes and the battery."""
+def power_lines(samples, now, watts, battery, mac_w=None):
+    """Dropdown section for the charger: the watts in the menu bar, their last 10 minutes and the battery.
+    `mac_w` is what the whole Mac draws (mac_watts); without it, the battery's own figure gives it."""
     if watts is None and battery is None:
-        return ["Charger unavailable | %s" % MUTED]
+        return ["Charger unavailable | %s%s" % (MUTED, tip(CHARGER_TIP))]
     battery = battery or {}
     flow = battery.get("battery_w")
     if watts is None or watts < CHARGER_MIN_W:
         parts = ["On battery"]
         if battery.get("percent") is not None:
             parts.append("%d%%" % battery["percent"])
-        if flow is not None and flow < 0:
+        if mac_w is not None:
+            parts.append("Mac uses %s" % fmt_watts(mac_w))
+        elif flow is not None and flow < 0:
             parts.append("Mac uses %s" % fmt_watts(-flow))
-        return ["%s | %s size=13" % (" · ".join(parts), TEXT)]
+        return ["%s | %s size=13%s" % (" · ".join(parts), TEXT, tip(BATTERY_TIP))]
 
     percent = "" if battery.get("percent") is None else " · battery %d%%" % battery["percent"]
     status, colour = charger_state(watts, flow)
@@ -674,9 +767,11 @@ def power_lines(samples, now, watts, battery):
     peak = max(readings, default=watts)
     rating = battery.get("rating")
     top = max(rating or 0, peak) or 1
-    mac_text = "" if flow is None else " · Mac uses %s" % fmt_watts(max(0.0, watts - flow))
+    if mac_w is None and flow is not None:
+        mac_w = max(0.0, watts - flow)
+    mac_text = "" if mac_w is None else " · Mac uses %s" % fmt_watts(mac_w)
     return [
-        "Charger %d W%s%s | color=%s size=13" % (round(watts), "" if status is None else " · " + status, percent, colour),
+        "Charger %d W%s%s | color=%s size=13%s" % (round(watts), "" if status is None else " · " + status, percent, colour, tip(CHARGER_TIP)),
         "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "w", now, top), colour),
         "Last 10 min · full bar = %s · peak %d W%s | size=11 %s" % (
             "%d W charger" % rating if rating and top == rating else "%d W (peak)" % round(peak),
@@ -701,13 +796,15 @@ def charger_state(watts, flow):
     return "pass-through", GREEN                      # battery full, held, or topping up by a trickle
 
 
-def timeline_lines(report):
-    """The last 48 hours as a chart (load by band, delay, each T3 freeze), then a submenu of when T3 freezes.
+def timeline_lines(report, watts_now=None):
+    """The last 48 hours as charts (load by band, delay, each T3 freeze; under it the whole Mac's watts),
+    then a submenu of when T3 freezes.
 
-    The chart sits in the dropdown itself, not in a submenu, so that it is visible at once.
+    The charts sit in the dropdown itself, not in a submenu, so that they are visible at once, and in one
+    card, so that the dropdown still fits the screen of a 14-inch MacBook Pro.
     """
     if report is None:
-        return ["Last 48 hours · loading… | size=13 %s" % MUTED]
+        return ["Last 48 hours · loading… | size=13 %s%s" % (MUTED, tip(TIMELINE_TIP))]
     if "error" in report:
         return ["History unavailable: %s | size=11 %s" % (clean(report["error"]), MUTED)]
 
@@ -720,20 +817,46 @@ def timeline_lines(report):
     else:
         caption = "Last 48 hours · T3 did not freeze"
     lines = [
-        "%s | size=13 %s" % (caption, TEXT),
+        "%s | size=13 %s%s" % (caption, TEXT, tip(TIMELINE_TIP)),
         # A menu cannot react to where the pointer is on an image, so a click on the chart's card (the chart
         # carries an "Open larger" label) opens the readout in a web view.
-        drawing_line("@chart", (chart.WIDTH, chart.HEIGHT), " href=file://%s webview=true webvieww=%d webviewh=%d" % (
-            (CHART_PAGE.replace(" ", "%20"),) + CHART_PAGE_SIZE)),
-        "Bars: highest load per %d min · line above them: delay of %d s or more · ▼ T3 froze %d s or more | size=11 %s" % (
-            timeline["bucket_s"] // 60, DELAY_ORANGE_S, chart.NOTICE_S, MUTED),
+        drawing_line("@chart", (chart.WIDTH, chart.HEIGHT), chart_link()),
     ]
+    power = power_use_lines(timeline, watts_now)
+    if power:   # the delay line's meaning moves to the tooltip, keeping the note to one line
+        lines += power + ["Bars: highest load and average watts per %d min · ▼ T3 froze %d s or more | size=11 %s" % (
+            timeline["bucket_s"] // 60, chart.NOTICE_S, MUTED)]
+    else:
+        lines.append("Bars: highest load per %d min · line above them: delay of %d s or more · ▼ T3 froze %d s or more | size=11 %s" % (
+            timeline["bucket_s"] // 60, DELAY_ORANGE_S, chart.NOTICE_S, MUTED))
 
-    lines.append("When T3 freezes · last 7 days | %s" % TEXT)
+    lines.append("When T3 freezes · last 7 days | %s%s" % (TEXT, tip(FREEZES_TIP)))
     conditions = report["conditions"]
     lines += ["--" + line for line in (condition_lines(conditions) if conditions else ["Collecting data… | size=12 %s" % TEXT])]
     lines.append("--Open data folder | href=file://%s/" % history.DATA_DIR.replace(" ", "%20"))
     return lines
+
+
+def chart_link():
+    """The click action of a chart's card: the larger charts with a pointer readout, in a web view."""
+    return " href=file://%s webview=true webvieww=%d webviewh=%d" % ((CHART_PAGE.replace(" ", "%20"),) + CHART_PAGE_SIZE)
+
+
+def power_use_lines(timeline, watts_now):
+    """Under the load chart: the whole Mac's watts now, their 48-hour average and peak, and their chart on the
+    same time axis. Nothing on a Mac without the reading."""
+    recorded = timeline.get("power_mean") is not None
+    if watts_now is None and not recorded:
+        return []
+    parts = ["Power use" + ("" if watts_now is None else " %s now" % fmt_watts(watts_now))]
+    if recorded:
+        parts += ["average %s" % fmt_watts(timeline["power_mean"]),
+                  "peak %s" % fmt_watts(max(w for w in timeline["power_peaks"] if w is not None))]
+        if timeline["power_since"] - timeline["start"] > timeline["bucket_s"]:
+            parts.append("since %s" % time.strftime("%a %d %b %H:%M", time.localtime(timeline["power_since"])).replace(" 0", " "))
+    else:
+        parts.append("nothing recorded yet")
+    return ["%s | size=12 %s" % (" · ".join(parts), TEXT), drawing_line("@power", (chart.WIDTH, chart.POWER_HEIGHT))]
 
 
 def condition_lines(conditions):
@@ -821,6 +944,7 @@ class Monitor:
         self.temp = None                                   # °C at the chip's hottest point; None where the SMC lacks it
         self.battery = None
         self.watt_readings = []                            # charger watts once a tick, averaged by sample()
+        self.system_readings = []                          # the whole Mac's watts once a tick, the same way
         self.fans = None                                   # [(rpm, max rpm)]; [] without fans; None unknown
         self.header = None                                 # (text, colour) of the menu bar item
         self.header_text = None                            # its SwiftBar line
@@ -882,6 +1006,9 @@ class Monitor:
             watts = self.power.watts_in()
             if watts is not None:
                 self.watt_readings.append(watts)
+            system = self.power.system_watts()
+            if system is not None:
+                self.system_readings.append(system)
         if not self.samples or now_up - self.samples[-1]["up"] >= SAMPLE_S - 0.05:
             self.sample(now, now_up)
         delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, now_up - DELAY_WINDOW_S)
@@ -907,20 +1034,22 @@ class Monitor:
         self.busy, self.ticks = cpu_busy_percent(self.ticks, ticks), ticks
         delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, previous["up"] if previous else now_up - SAMPLE_S)
         watts = sum(self.watt_readings) / len(self.watt_readings) if self.watt_readings else None
-        self.watt_readings = []
+        system_w = sum(self.system_readings) / len(self.system_readings) if self.system_readings else None
+        self.watt_readings, self.system_readings = [], []
         cpu_w = self.cpu_power.latest() if self.cpu_power else None
         self.battery = self.power.battery() if self.power else None
+        mac_w = mac_watts(system_w, watts, self.battery)
         self.fans = self.power.fans() if self.power else None
         self.temp = self.power.chip_temp() if self.power else None
         latest = {"t": round(now, 1), "up": round(now_up, 2), "load": round(load, 2), "delay": round(delay, 2),
                   "gpu": self.gpu[0], "mem": memory["pressure"] if memory else None, "sw": swap_bytes(),
-                  "w": None if watts is None else round(watts, 1),
+                  "w": None if watts is None else round(watts, 1), "mw": None if mac_w is None else round(mac_w, 1),
                   "cw": None if cpu_w is None else round(cpu_w, 1), "gw": None if self.gpu_w is None else round(self.gpu_w, 2)}
         self.samples = [s for s in self.samples if now - s["t"] <= GRAPH_WINDOW_S] + [latest]
         self.rows.put((now, load, dict(
             gap=now_up - previous["up"] if previous else None,
             mem=memory["pressure"] if memory else None, level=memory["level"] if memory else None,
-            swap=swap_rate([previous, latest], float("inf")) if previous else None, heat=heat, delay=delay)))
+            swap=swap_rate([previous, latest], float("inf")) if previous else None, heat=heat, delay=delay, power=mac_w)))
         self.memory, self.heat = memory, heat
         self.body = None                             # redrawn by tick()
 
@@ -958,6 +1087,7 @@ class Monitor:
             timeline = report["timeline"]
             drawers["@chart"] = ((report["computed_at"],), lambda view, dark: chart.draw(
                 view, timeline, LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S, dark))
+            drawers["@power"] = ((report["computed_at"],), lambda view, dark: chart.draw_power(view, timeline, dark))
         return drawers
 
     def core_column_groups(self):
@@ -987,7 +1117,7 @@ class Monitor:
         # Fans and heat, on a Mac that has fans: one line at the top
         fans = fan_line(self.fans, self.heat)
         if fans:
-            lines += [fans, "---"]
+            lines += [fans + tip(FANS_TIP), "---"]
 
         # Delay: what the menu bar colour shows
         window = now_up - DELAY_WINDOW_S
@@ -1000,8 +1130,8 @@ class Monitor:
         peak = max(s["load"] for s in samples)
         top = max(self.cores, peak)
         colour = load_color(load1)
-        lines.append("CPU load %s · %.1f× cores · ≈%d waiting | color=%s size=13" % (
-            fmt_load(load1), load1 / self.cores, max(0, round(load1 - self.cores)), colour))
+        lines.append("CPU load %s · %.1f× cores · ≈%d waiting | color=%s size=13%s" % (
+            fmt_load(load1), load1 / self.cores, max(0, round(load1 - self.cores)), colour, tip(CPU_TIP % (self.cores, self.cores))))
         temp = temp_line(self.temp, self.heat)
         if temp:
             lines.append(temp)
@@ -1022,11 +1152,12 @@ class Monitor:
         gpu, gpu_cores = self.gpu
         readings = [s["gpu"] for s in samples if s.get("gpu") is not None]
         if gpu is None or not readings:
-            lines.append("GPU unavailable | %s" % MUTED)
+            lines.append("GPU unavailable | %s%s" % (MUTED, tip(GPU_TIP)))
         else:
             gpu_w = latest.get("gw")
-            lines.append("GPU %d%% busy%s%s | color=%s size=13" % (
-                gpu, " · %d cores" % gpu_cores if gpu_cores else "", "" if gpu_w is None else " · " + fmt_watts(gpu_w), gpu_color(gpu)))
+            lines.append("GPU %d%% busy%s%s | color=%s size=13%s" % (
+                gpu, " · %d cores" % gpu_cores if gpu_cores else "", "" if gpu_w is None else " · " + fmt_watts(gpu_w), gpu_color(gpu),
+                tip(GPU_TIP)))
             lines.append("%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "gpu", now, 100), gpu_color(gpu)))
             group = self.gpu_column_group()
             if group and atlas:
@@ -1034,23 +1165,23 @@ class Monitor:
             lines.append("Last 10 min · full bar = 100%% · peak %d%% · macOS reports the GPU as one figure | size=11 %s" % (max(readings), MUTED))
 
         lines.append("---")
-        lines += timeline_lines(self.report)
+        lines += timeline_lines(self.report, latest.get("mw"))
 
         # Charger: the watts after the load in the menu bar
         if self.power:
             lines.append("---")
-            lines += power_lines(samples, now, latest.get("w"), self.battery)
+            lines += power_lines(samples, now, latest.get("w"), self.battery, latest.get("mw"))
 
         # RAM
         lines.append("---")
         memory = self.memory
         if memory is None:
-            lines.append("RAM pressure unavailable | %s" % MUTED)
+            lines.append("RAM pressure unavailable | %s%s" % (MUTED, tip(RAM_TIP)))
         else:
             level_name, level_color = MEMORY_LEVELS.get(memory["level"], ("unknown", ORANGE))
             swapping = swap_rate(samples, SWAP_WINDOW_S)
             lines += [
-                "RAM pressure %d%% · %s | color=%s size=13" % (memory["pressure"], level_name, level_color),
+                "RAM pressure %d%% · %s | color=%s size=13%s" % (memory["pressure"], level_name, level_color, tip(RAM_TIP)),
                 "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "mem", now, 100), level_color),
                 "Last 10 min · peak %d%% · swap %.1f GB%s | size=11 %s" % (
                     max(s["mem"] for s in samples if s.get("mem") is not None), memory["swap_used"] / 1e9,
@@ -1062,16 +1193,16 @@ class Monitor:
         if not fans:
             lines.append("---")
             if self.heat is None:
-                lines.append("Heat unavailable | %s" % MUTED)
+                lines.append("Heat unavailable | %s%s" % (MUTED, tip(HEAT_TIP)))
             else:
                 heat_name, heat_color, heat_effect = HEAT_STATES[self.heat]
-                lines.append("Heat: %s%s | color=%s size=13" % (heat_name, heat_effect, heat_color))
+                lines.append("Heat: %s%s | color=%s size=13%s" % (heat_name, heat_effect, heat_color, tip(HEAT_TIP)))
                 if self.fans == []:
                     lines.append("No fan: macOS slows the CPU at serious or critical | size=11 %s" % MUTED)
 
         # Top processes
         lines.append("---")
-        lines.append("Top CPU (100%% = 1 core) | size=11 %s" % MUTED)
+        lines.append("Top CPU (100%% = 1 core) | size=11 %s%s" % (MUTED, tip(TOP_TIP)))
         for name, pct, count in self.processes:
             label = clean(name if count == 1 else "%s ×%d" % (name, count))
             if len(label) > 24:
