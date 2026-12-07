@@ -325,7 +325,7 @@ results += [check("with fans: fans and heat open the dropdown on one line", unti
             check("the GPU section comes right after the CPU's, before the 48 hours; the CPU columns are the CPU's only",
                   (cpu_at < gpu_at < next(i for i, line in enumerate(lines) if line.startswith("Last 48 hours")),
                    lines[gpu_at - 1], [group["label"] for group in fanned.core_column_groups()][-1] != "GPU"), (True, "---", True)),
-            check("heat: on the fan line with fans; its own section, with the no-fan note, without", ("Heat:" in fanned.body, "No fan:" in fanned.body, "Heat: fair" in fanless.body, "No fan:" in fanless.body, fanless.body.split("\n")[0].startswith("Delay ")),
+            check("heat: on the fan line with fans; its own section, with the no-fan note, without", (any("Heat:" in line for line in untip(fanned.body.split("\n"))), "No fan:" in fanned.body, "Heat: fair" in fanless.body, "No fan:" in fanless.body, fanless.body.split("\n")[0].startswith("Delay ")),
                   (False, False, True, True, True))]
 
 # ---- the dropdown drawn as cards
@@ -445,7 +445,9 @@ results += [check("in the dropdown the power line sits in the 48-hour card, unde
 heads = [line for line in mlines if line != "---" and (mlines.index(line) == 0 or mlines[mlines.index(line) - 1] == "---")]
 results += [check("every section's first line carries a tooltip", [line.split(" | ")[0][:20] for line in heads if ' tooltip="' not in line], []),
             check("tooltips have no double quote inside and break lines with \\n", all(line.split(' tooltip="', 1)[1].count('"') == 1 and "\\n" in line for line in heads), True),
-            check("the CPU tooltip names this Mac's cores", "This Mac has %d cores" % metered.cores in next(line for line in heads if line.startswith("CPU load")), True),
+            check("the CPU tooltip names this Mac's cores", "%d cores: above a load of %d" % (metered.cores, metered.cores) in next(line for line in heads if line.startswith("CPU load")), True),
+            check("tooltips stay short: at most 7 lines, none over 80 characters", [name for name in dir(p) if name.endswith("_TIP") and (
+                len(getattr(p, name).split("\n")) > 7 or max(len(line) for line in getattr(p, name).split("\n")) > 80)], []),
             check("quoted parameters keep their spaces and their \\n, as SwiftBar reads them", cards.parse('Text | color=#1 tooltip="a b\\nc · d" size=11 x=\'e f\''),
                   ("Text", {"color": "#1", "tooltip": "a b\\nc · d", "size": "11", "x": "e f"})),
             check("an unclosed quote runs to the end of the line", cards.parse('T | tooltip="a b'), ("T", {"tooltip": "a b"}))]

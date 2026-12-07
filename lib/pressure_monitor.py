@@ -102,68 +102,60 @@ MEMORY_LEVELS = {1: ("normal", GREEN), 2: ("warning", YELLOW), 4: ("critical", R
 HEAT_STATES = {0: ("nominal", GREEN, ""), 1: ("fair", GREEN, ""),
                2: ("serious", ORANGE, " · CPU may be slowed"), 3: ("critical", RED, " · CPU slowed")}
 
-# What each card's ⓘ explains: SwiftBar shows the text while the pointer rests on the card.
-FANS_TIP = """Fans: how fast each fan spins (rpm), and the fastest one as a share of its top speed.
-Read from the Mac's system controller (SMC) every 5 seconds.
-Heat is macOS's own thermal state. Nominal and fair are normal;
-at serious or critical macOS slows the CPU to cool it down.
-Green under 40% of top speed · yellow from 40% · orange from 60% · red from 80%."""
-DELAY_TIP = """Delay: how late the Mac runs small, quick jobs right now.
-It is the slowness you feel: typing lag, clicks that take a moment to land.
-Measured two ways: how late a 1-second timer in this monitor fires,
-and how long a tiny program takes to start (one every 5 seconds).
-The figure is the worst of the last 15 seconds, and it colours the menu bar.
-Green under 1 s · orange from 1 s · red from 5 s, when T3 shows its 'froze' notice.
-Bars: the worst delay in each 20 seconds of the last 10 minutes."""
-CPU_TIP = """CPU load: how many tasks want a CPU core, running or waiting for one,
-averaged over the last minute (the load average macOS keeps). It is the menu bar number.
-This Mac has %d cores: a load of %d keeps every one busy, and above that tasks queue.
-'× cores' is the load divided by the cores; 'waiting' is the load minus the cores.
-Green up to 150 · orange up to 400 · red above (set from experience on this Mac).
-Temperature: the chip's hottest sensor, against 110 °C, near where Apple chips slow down.
-Columns: how busy each core was over the last 5 seconds, fastest cores first.
-CPU W: the processor's watts, Apple's own figure (powermetrics). The line under the
-columns: CPU watts, and GPU watts in purple, over the last 10 minutes.
-Bars: the highest load in each 20 seconds of the last 10 minutes."""
-GPU_TIP = """GPU: the share of time the graphics processor was busy, as its driver reports it.
-macOS gives one figure for all its cores, so every column shows the same height.
-Watts: the energy the GPU used over the last 5 seconds, from macOS's energy counters.
-Green under 70% · orange to 90% · red above.
-Bars: the highest figure in each 20 seconds of the last 10 minutes."""
-TIMELINE_TIP = """Last 48 hours. A gap: the Mac was asleep or off. Click for larger charts with exact times.
-Load bars: the highest CPU load in each 20 minutes, in the menu bar's colours
-(green up to 150, orange up to 400, red above).
-The thin line above them: the delay reached 1 s (orange) or 5 s (red).
-▼ T3 Code froze for 5 s or more · a short tick: a freeze of 2 to 5 s.
-Power use: the watts the whole Mac draws, from the charger or the battery:
-chip, screen, SSD and the rest. Charging the battery is not counted.
-Read from the Mac's system controller (SMC) every second, averaged over 5 seconds,
-and saved on this Mac with the load history (8 days).
-Power bars: the average watts in each 20 minutes; the faint top reaches the highest 5-second reading.
-Average and peak: over the last 48 hours of readings."""
-FREEZES_TIP = """How often T3 Code froze over the last 7 days while each slow-down
-condition held (a long delay, RAM pressure, swapping, heat, high load),
-against how often it froze when none of them held."""
-CHARGER_TIP = """Charger: the watts coming in from the power adapter, read every second.
-Part runs the Mac and part charges the battery; 'Mac uses' is what runs the Mac.
-When the Mac needs more than the charger gives, the battery makes up the rest:
-the card turns orange and says how the work is split.
-Bars: the highest watts in each 20 seconds of the last 10 minutes."""
-BATTERY_TIP = """On battery: the Mac runs on its battery alone.
-'Mac uses' is the watts the whole Mac draws from it, read every second."""
-RAM_TIP = """RAM pressure: how hard macOS is working to find free memory,
-the figure Activity Monitor shows (100 minus the share macOS calls free).
-Colour: macOS's own level: green normal, yellow warning, red critical.
-Swap: memory moved out to the SSD when RAM runs short. 'Swapping' is that traffic
-over the last minute; steady swapping makes the Mac slow.
-Bars: the highest pressure in each 20 seconds of the last 10 minutes."""
-HEAT_TIP = """Heat: macOS's own thermal state. Nominal and fair are normal.
-At serious or critical macOS slows the CPU to cool it down.
-A Mac without fans reaches that sooner under long, heavy work."""
-TOP_TIP = """Top CPU: the programs using the most CPU right now, added up by name
-(×9 means nine processes with that name). 100% is one core fully busy,
-so 400% is four cores. From ps, refreshed every 30 seconds.
-Click to open Activity Monitor."""
+# What each card's ⓘ explains: SwiftBar shows the text while the pointer rests on the card. One line on
+# what the figure is, then short bullets: a tooltip is read at a glance.
+FANS_TIP = """Fans: how fast the fans spin.
+
+• %: the fastest fan against its top speed
+• Heat: macOS's own state; at serious or critical it slows the CPU
+• Green under 40% · yellow 40% · orange 60% · red 80%"""
+DELAY_TIP = """Delay: how late the Mac runs quick jobs. The lag you feel.
+
+• Measured: a 1-second timer firing late, a tiny program starting slowly
+• Shows the worst of the last 15 s; it colours the menu bar
+• Green under 1 s · orange 1 s · red 5 s (T3 shows 'froze')"""
+CPU_TIP = """CPU load: tasks running or waiting for a core, averaged over 1 minute.
+The menu bar number.
+
+• %d cores: above a load of %d, tasks wait their turn
+• Green up to 150 · orange up to 400 · red above
+• Temperature: the hottest chip sensor; chips slow down near 110 °C
+• Columns: each core's use · line: CPU and GPU watts"""
+GPU_TIP = """GPU: how busy the graphics chip is.
+
+• macOS reports one figure for all its cores
+• W: the GPU's power over the last 5 s
+• Green under 70% · orange 70% · red 90%"""
+TIMELINE_TIP = """Last 48 hours. Gaps: the Mac was asleep. Click for larger charts.
+
+• Load bars: highest load per 20 min
+• Line above them: a delay of 1 s (orange) or 5 s (red)
+• ▼ T3 froze 5 s or more · tick: 2 to 5 s
+• Power bars: the whole Mac's average watts per 20 min · faint top: peak"""
+FREEZES_TIP = """How often T3 froze in the last 7 days under each slow-down,
+compared with calm times."""
+CHARGER_TIP = """Charger: watts coming in from the power adapter.
+
+• Mac uses: the part that runs the Mac; the rest charges the battery
+• Orange: the Mac needs more than the charger gives, so the battery helps"""
+BATTERY_TIP = """On battery.
+
+• Mac uses: the watts the whole Mac draws now"""
+RAM_TIP = """RAM pressure: how hard macOS works to free memory, as Activity Monitor shows it.
+
+• Green normal · yellow warning · red critical
+• Swap: memory moved to the SSD when RAM runs short
+• Steady swapping slows the Mac"""
+HEAT_TIP = """Heat: macOS's own thermal state.
+
+• Nominal and fair are normal
+• Serious or critical: macOS slows the CPU
+• A Mac without fans gets there sooner"""
+TOP_TIP = """Top CPU: the programs using the most CPU now.
+
+• 100% = one core fully busy
+• ×9 = nine processes with that name
+• Click to open Activity Monitor"""
 
 
 # ---------- collectors ----------
