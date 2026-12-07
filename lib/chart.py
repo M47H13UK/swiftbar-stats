@@ -23,7 +23,8 @@ PLOT_W = 432                         # pt: 9 pt per hour over 48 hours
 MARKER_H, DELAY_H, PLOT_H, AXIS_H = 10, 5, 60, 15   # freeze markers, delay line, bars, time axis
 WIDTH = LEFT + PLOT_W + RIGHT        # pt, for the menu item's width= and height=
 HEIGHT = MARKER_H + DELAY_H + PLOT_H + AXIS_H
-POWER_PAD, POWER_PLOT_H = 6, 40      # pt: room for the top scale label, and the power bars
+BARE_HEIGHT = HEIGHT - AXIS_H + 1    # draw() without its time axis, when draw_power()'s sits under it
+POWER_PAD, POWER_PLOT_H = 6, 32      # pt: room for the top scale label, and the power bars
 POWER_HEIGHT = POWER_PAD + POWER_PLOT_H + AXIS_H
 LOAD_CAP = 1000                      # higher loads are drawn at full height
 NOTICE_S = 5                         # T3 shows a notice for a freeze this long
@@ -48,10 +49,11 @@ def render(timeline, green_max, orange_max, delay_orange, delay_red, dark=True):
     return canvas.png_base64()
 
 
-def draw(canvas, timeline, green_max, orange_max, delay_orange, delay_red, dark=True):
+def draw(canvas, timeline, green_max, orange_max, delay_orange, delay_red, dark=True, axis=True):
     """Draw `timeline` on `canvas` (a Canvas, or a View of one WIDTH by HEIGHT pt). Loads up to
     `green_max` are green and up to `orange_max` orange; delays from `delay_orange` seconds are marked
-    orange and from `delay_red` red."""
+    orange and from `delay_red` red. Without `axis`, no time labels: BARE_HEIGHT pt, for a card whose
+    power chart below carries them."""
     start, end = timeline["start"], timeline["end"]
     left, top = LEFT * SCALE, (MARKER_H + DELAY_H) * SCALE
     right, bottom = left + PLOT_W * SCALE, top + PLOT_H * SCALE
@@ -98,7 +100,8 @@ def draw(canvas, timeline, green_max, orange_max, delay_orange, delay_red, dark=
         else:
             canvas.fill(x, tip - 7, x + SCALE, tip, ink + (150,))
 
-    _time_axis(canvas, start, end, x_of, left, right, bottom)
+    if axis:
+        _time_axis(canvas, start, end, x_of, left, right, bottom)
     _open_larger(canvas, dark)
 
 

@@ -416,8 +416,10 @@ results += [check("power line: the watts now, the 48 h average and peak, and sin
             check("power line: nothing on a Mac with no reading; 'nothing recorded yet' before the first row is in the history", (
                 p.power_use_lines(dict(empty_power, power_mean=None, power_since=None), None), p.power_use_lines(dict(empty_power, power_mean=None, power_since=None), 9.0)[0].split(" | ")[0]),
                   ([], "Power use 9.0 W now · nothing recorded yet")),
-            check("timeline card: load chart, power line and chart, a one-line note, then the freezes submenu", [line.split(" ")[0] if not line.startswith("| image=") else line.split()[1] for line in p.timeline_lines(report, 21.24)[:6]],
-                  ["Last", "image=@chart", "Power", "image=@power", "Bars:", "When"]),
+            check("timeline card: load chart without its time axis, power line, power chart with the axis, then the freezes submenu; the legend is in the tooltip",
+                  [line.split(" ")[0] if not line.startswith("| image=") else line.split()[1] for line in p.timeline_lines(report, 21.24)[:5]],
+                  ["Last", "image=@chart-bare", "Power", "image=@power", "When"]),
+            check("the bare load chart is its axis shorter, and still opens the larger charts", (chart.BARE_HEIGHT, "href=file://" in p.timeline_lines(report, 21.24)[1]), (chart.HEIGHT - chart.AXIS_H + 1, True)),
             check("timeline card without watts: the note explains the delay line as before", p.timeline_lines(dict(report, timeline=dict(empty_power, power_mean=None, power_since=None)), None)[2].split(" | ")[0],
                   "Bars: highest load per 20 min · line above them: delay of 1 s or more · ▼ T3 froze 5 s or more"),
             check("the whole Mac's watts: the SMC's reading, else charger less battery charging, else the battery's on battery", [
@@ -437,7 +439,7 @@ metered.report = report
 mlines = metered.body_lines(time.time(), up + 6)
 starts = [line.split(" ")[0] for line in mlines]
 results += [check("in the dropdown the power line sits in the 48-hour card, under the load chart", (
-                mlines[starts.index("Power") - 1].startswith("| image=@chart "), starts.index("Last") < starts.index("Power") < starts.index("When") < starts.index("Charger")), (True, True))]
+                mlines[starts.index("Power") - 1].startswith("| image=@chart-bare "), starts.index("Last") < starts.index("Power") < starts.index("When") < starts.index("Charger")), (True, True))]
 
 # ---- tooltips: an ⓘ on every card, the explanation when the pointer rests on it
 heads = [line for line in mlines if line != "---" and (mlines.index(line) == 0 or mlines[mlines.index(line) - 1] == "---")]

@@ -801,8 +801,9 @@ def timeline_lines(report, watts_now=None):
     """The last 48 hours as charts (load by band, delay, each T3 freeze; under it the whole Mac's watts),
     then a submenu of when T3 freezes.
 
-    The charts sit in the dropdown itself, not in a submenu, so that they are visible at once, and in one
-    card, so that the dropdown still fits the screen of a 14-inch MacBook Pro.
+    The charts sit in the dropdown itself, not in a submenu, so that they are visible at once. With the
+    watts they share one card and one time axis, and the legend is in the tooltip, so that the dropdown
+    still fits the screen of a 13-inch MacBook Air.
     """
     if report is None:
         return ["Last 48 hours · loading… | size=13 %s%s" % (MUTED, tip(TIMELINE_TIP))]
@@ -821,15 +822,14 @@ def timeline_lines(report, watts_now=None):
         "%s | size=13 %s%s" % (caption, TEXT, tip(TIMELINE_TIP)),
         # A menu cannot react to where the pointer is on an image, so a click on the chart's card (the chart
         # carries an "Open larger" label) opens the readout in a web view.
-        drawing_line("@chart", (chart.WIDTH, chart.HEIGHT), chart_link()),
     ]
     power = power_use_lines(timeline, watts_now)
-    if power:   # the delay line's meaning moves to the tooltip, keeping the note to one line
-        lines += power + ["Bars: highest load and average watts per %d min · ▼ T3 froze %d s or more | size=11 %s" % (
-            timeline["bucket_s"] // 60, chart.NOTICE_S, MUTED)]
+    if power:
+        lines += [drawing_line("@chart-bare", (chart.WIDTH, chart.BARE_HEIGHT), chart_link())] + power
     else:
-        lines.append("Bars: highest load per %d min · line above them: delay of %d s or more · ▼ T3 froze %d s or more | size=11 %s" % (
-            timeline["bucket_s"] // 60, DELAY_ORANGE_S, chart.NOTICE_S, MUTED))
+        lines += [drawing_line("@chart", (chart.WIDTH, chart.HEIGHT), chart_link()),
+                  "Bars: highest load per %d min · line above them: delay of %d s or more · ▼ T3 froze %d s or more | size=11 %s" % (
+                      timeline["bucket_s"] // 60, DELAY_ORANGE_S, chart.NOTICE_S, MUTED)]
 
     lines.append("When T3 freezes · last 7 days | %s%s" % (TEXT, tip(FREEZES_TIP)))
     conditions = report["conditions"]
@@ -1089,6 +1089,8 @@ class Monitor:
             timeline = report["timeline"]
             drawers["@chart"] = ((report["computed_at"],), lambda view, dark: chart.draw(
                 view, timeline, LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S, dark))
+            drawers["@chart-bare"] = ((report["computed_at"],), lambda view, dark: chart.draw(
+                view, timeline, LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S, dark, axis=False))
             drawers["@power"] = ((report["computed_at"],), lambda view, dark: chart.draw_power(view, timeline, dark))
         return drawers
 
