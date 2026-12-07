@@ -541,14 +541,15 @@ class Power:
 
 def mac_watts(system_w, charger_w, battery):
     """Watts the whole Mac draws: the SMC's own reading, else the charger's watts less what charges the
-    battery (the battery's watts alone on battery). None when neither is known."""
+    battery, or on battery the battery's watts alone. None when that is not known, never a guess."""
     if system_w is not None:
         return system_w
-    flow = (battery or {}).get("battery_w")
+    battery = battery or {}
+    flow = battery.get("battery_w")
     if flow is None:
         return None
-    if charger_w is not None and charger_w >= CHARGER_MIN_W:
-        return max(0.0, charger_w - flow)
+    if battery.get("plugged"):
+        return None if charger_w is None else max(0.0, charger_w - flow)
     return max(0.0, -flow)
 
 

@@ -394,13 +394,15 @@ pm = lambda ts: int((ts - ptl["first_minute"]) // 60)
 results += [check("power column: none in rows from before it", (ptl["power"][pb(P0 + 10)], ptl["power_peaks"][pb(P0 + 10)]), (None, None)),
             check("power per bucket: the average and the highest reading", (ptl["power"][pb(P0 + B + 10)], ptl["power_peaks"][pb(P0 + B + 10)]), (25.0, 30.0)),
             check("power per bucket: a spike lifts the highest, barely the average", (ptl["power"][pb(P0 + 2 * B + 30)], ptl["power_peaks"][pb(P0 + 2 * B + 30)]), (50.2, 95)),
-            check("power per minute: average and highest", (ptl["minute_power"][pm(P0 + B + 2)], ptl["minute_power_peaks"][pm(P0 + B + 2)]), (25.0, 30.0)),
+            check("power per minute: average, highest and how many readings", (ptl["minute_power"][pm(P0 + B + 2)], ptl["minute_power_peaks"][pm(P0 + B + 2)], ptl["minute_power_counts"][pm(P0 + B + 2)]), (25.0, 30.0, 12)),
             check("power over the window: the mean of every reading, and the first one's time", (ptl["power_mean"], ptl["power_since"]), (round((240 * 25.0 + 100.4) / 242, 1), P0 + B)),
             check("power arrays line up with the load arrays", (len(ptl["power"]), len(ptl["minute_power"])), (len(ptl["peaks"]), len(ptl["minutes"]))),
             check("power scale: the first step at or above the peak", [chart.power_top(v) for v in ([None], [9.9], [10.0], [31], [95], [None, 140.2], [999])], [10, 10, 10, 40, 100, 150, 400])]
 ppage = chart.page(ptl, 150, 400, 1, 5)
 pdata = json.loads(ppage[ppage.index("const D = ") + 10:ppage.index(";\nconst RANGES")])
-results += [check("the page carries the minute watts", (pdata["power"] == ptl["minute_power"], pdata["powerPeaks"] == ptl["minute_power_peaks"], pdata["powerSteps"][0]), (True, True, 10))]
+results += [check("the page carries the minute watts and their reading counts, so a bar weighs every reading alike", (
+                pdata["power"] == ptl["minute_power"], pdata["powerCounts"] == ptl["minute_power_counts"], pdata["powerPeaks"] == ptl["minute_power_peaks"], pdata["powerSteps"][0]),
+                  (True, True, True, 10))]
 empty_power = dict(ptl, power=[None] * len(ptl["power"]), power_peaks=[None] * len(ptl["power"]))
 results += [check("the power chart draws its bars, and an empty one only its frame", (
                 drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, ptl)) > drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, empty_power)) + 500,
@@ -418,9 +420,12 @@ results += [check("power line: the watts now, the 48 h average and peak, and sin
                   ["Last", "image=@chart", "Power", "image=@power", "Bars:", "When"]),
             check("timeline card without watts: the note explains the delay line as before", p.timeline_lines(dict(report, timeline=dict(empty_power, power_mean=None, power_since=None)), None)[2].split(" | ")[0],
                   "Bars: highest load per 20 min · line above them: delay of 1 s or more · ▼ T3 froze 5 s or more"),
-            check("the whole Mac's watts: the SMC's reading, else charger less battery charging, else the battery's", [
-                p.mac_watts(21.0, 54.0, {"battery_w": 33.0}), p.mac_watts(None, 54.0, {"battery_w": 33.0}), p.mac_watts(None, 0.0, {"battery_w": -9.5}),
-                p.mac_watts(None, 54.0, None), p.mac_watts(None, None, {"battery_w": None})], [21.0, 21.0, 9.5, None, None])]
+            check("the whole Mac's watts: the SMC's reading, else charger less battery charging, else the battery's on battery", [
+                p.mac_watts(21.0, 54.0, {"plugged": True, "battery_w": 33.0}), p.mac_watts(None, 54.0, {"plugged": True, "battery_w": 33.0}),
+                p.mac_watts(None, 0.0, {"plugged": True, "battery_w": -9.5}), p.mac_watts(None, None, {"plugged": False, "battery_w": -9.5})], [21.0, 21.0, 9.5, 9.5]),
+            check("the whole Mac's watts: unknown, never a guess, without the charger's reading while plugged in or without the battery's", [
+                p.mac_watts(None, None, {"plugged": True, "battery_w": 30.0}), p.mac_watts(None, None, {"plugged": True, "battery_w": -10.0}),
+                p.mac_watts(None, 54.0, None), p.mac_watts(None, 54.0, {"plugged": True, "battery_w": None})], [None, None, None, None])]
 h.DATA_DIR, h.STATE_FILE, h.STALLS_FILE, h.STALL_LOG = saved
 
 metered = p.Monitor(write=[].append, power=FakePower([54.0] * 6, charging))

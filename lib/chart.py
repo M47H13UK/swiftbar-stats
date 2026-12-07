@@ -348,7 +348,8 @@ def page(timeline, green_max, orange_max, delay_orange, delay_red):
     """A self-contained HTML page of the timelines with a pointer readout (time, load, delay, freezes, watts)."""
     data = {"firstMinute": timeline["first_minute"], "minutes": timeline["minutes"],
             "delays": timeline["minute_delays"], "end": timeline["end"],
-            "power": timeline["minute_power"], "powerPeaks": timeline["minute_power_peaks"], "powerSteps": POWER_STEPS,
+            "power": timeline["minute_power"], "powerCounts": timeline["minute_power_counts"],
+            "powerPeaks": timeline["minute_power_peaks"], "powerSteps": POWER_STEPS,
             "freezes": timeline["freezes"], "green": green_max, "orange": orange_max, "cap": LOAD_CAP,
             "delayOrange": delay_orange, "delayRed": delay_red, "notice": NOTICE_S}
     return _PAGE.replace("__DATA__", json.dumps(data, separators=(",", ":")))
@@ -409,10 +410,10 @@ function geometry() {
            y: load => H - BOTTOM - fraction(load) * (H - BOTTOM - TOP) };
 }
 
-function mean(values, from, to) {                          // average of the minutes with a reading
+function powerMean(from, to) {                             // average watts over every reading in the minutes
   let sum = 0, count = 0;
   for (let i = Math.max(0, Math.floor(from)); i < Math.min(total, to); i++)
-    if (values[i] !== null) { sum += values[i]; count++; }
+    if (D.power[i] !== null) { sum += D.power[i] * D.powerCounts[i]; count += D.powerCounts[i]; }
   return count ? Math.round(sum / count * 10) / 10 : null;
 }
 
@@ -480,7 +481,7 @@ function draw() {
     if (delay !== null && delay >= D.delayOrange) {
       ctx.fillStyle = delay < D.delayRed ? ORANGE : RED; ctx.fillRect(x0, MARK + 1, x1 - x0, 3);
     }
-    const average = mean(D.power, from, to), top = peak(D.powerPeaks, from, to);
+    const average = powerMean(from, to), top = peak(D.powerPeaks, from, to);
     if (average !== null) {
       const w = x1 - x0 - (x1 - x0 > 4 ? 1 : 0), y = Math.min(Math.round(py(average)), PBOTTOM - 1);
       ctx.fillStyle = power;
@@ -507,7 +508,7 @@ function draw() {
     let html = "<b>" + day(d) + ", " + clock(d) + (single ? "" : " to " + clock(at(to))) + "</b><br>";
     html += value === null ? "No reading" : "Load " + value + (single ? "" : ' <span class="m">highest in these ' + (to - from) + " min</span>");
     if (delay !== null && delay >= D.delayOrange) html += "<br>Delay " + (single ? "" : "up to ") + delay + " s";
-    const average = mean(D.power, from, to), top = peak(D.powerPeaks, from, to);
+    const average = powerMean(from, to), top = peak(D.powerPeaks, from, to);
     if (average !== null) html += "<br>Power " + watts(average) + ' <span class="m">average, highest ' + watts(top) + "</span>";
     if (frozen.length) html += "<br>T3 froze " + frozen.slice(0, 3).map(([t, s]) => Math.round(s) + " s at " + clock(new Date(t * 1000))).join(", ") + (frozen.length > 3 ? " and " + (frozen.length - 3) + " more" : "");
     tip.innerHTML = html; tip.style.display = "block";

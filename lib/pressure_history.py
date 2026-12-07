@@ -235,6 +235,7 @@ def _timeline(samples, stalls, now):
             "peaks": peaks, "delays": tidy(delays), "power": mean(power_sums), "power_peaks": tidy(power_peaks),
             "first_minute": first_minute, "minutes": tidy(minute_peaks), "minute_delays": tidy(minute_delays),
             "minute_power": mean(minute_power_sums), "minute_power_peaks": tidy(minute_power_peaks),
+            "minute_power_counts": [count for _, count in minute_power_sums],
             "power_mean": round(sum(sample["power"] for sample in powered) / len(powered), 1) if powered else None,
             "power_since": powered[0]["t"] if powered else None,
             "freezes": [[t, delay_ms / 1000] for t, delay_ms in stalls if start <= t <= now]}
