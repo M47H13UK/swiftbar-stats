@@ -154,7 +154,8 @@ results += [check("disk space rounded down: GB under 10 with a decimal, whole GB
             check("the disk part makes the pill wider, not a second item", pill_size(p.header_line(4.2, 0, 8, ("29 GB", p.ORANGE))[8:].split(" ")[0])[0] > pill_size(p.header_line(4.2, 0, 8)[8:].split(" ")[0])[0], True),
             check("without the pill the disk part still shows, in the delay colour's text", (setattr(p.pill, "render_segments", lambda *a: None), p.header_line(4.2, 0, 8, ("9.4 GB", p.RED)), setattr(p.pill, "render_segments", __import__("importlib").reload(p.pill).render_segments))[1],
                   ":circle.fill: 4.2 · 8W · 9.4 GB | sfcolor=%s dropdown=false" % p.GREEN),
-            check("the RAM note with free disk space stays one line at its widest", cards._width("Last 10 min · peak 100% · swap 99.9 GB · swapping 99 MB/s · disk 9.9 GB free", p.pill.load_atlas()["note"]) <= (cards.WIDTH - 2 * cards.PAD_X) * cards.SCALE, True),
+            check("the RAM heading with the disk beside it fits the card at its widest, the ⓘ kept clear", (cards._width("RAM pressure 100% · critical", p.pill.load_atlas()["head"]) + (cards.BESIDE_GAP + cards.INFO_D + cards.INFO_GAP) * cards.SCALE
+                  + cards._width("Disk 9.9 GB free", p.pill.load_atlas()["head"])) <= (cards.WIDTH - 2 * cards.PAD_X) * cards.SCALE, True),
             check("the startup disk is read", (lambda d: d is not None and 0 <= d[0] <= d[1])(p.disk_space()), True)]
 watt_samples = [{"t": 1000.0, "w": 0.0}, {"t": 1300.0, "w": 58.0}, {"t": 1595.0, "w": 54.0}]
 charging = {"plugged": True, "charging": True, "full": False, "percent": 78, "rating": 65, "battery_w": 1.07}
@@ -354,10 +355,13 @@ results += [check("with fans: fans and heat open the dropdown on one line", unti
             check("the GPU section comes right after the CPU's, before the 48 hours; the CPU columns are the CPU's only",
                   (cpu_at < gpu_at < next(i for i, line in enumerate(lines) if line.startswith("Last 48 hours")),
                    lines[gpu_at - 1], [group["label"] for group in fanned.core_column_groups()][-1] != "GPU"), (True, "---", True)),
-            check("disk: on the RAM card's last line, no card of its own", (lambda ls: (ls[next(i for i, line in enumerate(ls) if line.startswith("RAM pressure")) + 2].split(" | ")[0].endswith(" · disk 22 GB free"), any(line.startswith("Disk") for line in ls)))(
-                      untip((setattr(fanless, "disk", (22.4, 494.4)), fanless.body_lines(time.time(), up))[1])), (True, False)),
-            check("disk unread: the RAM line as before", (lambda ls: ls[next(i for i, line in enumerate(ls) if line.startswith("RAM pressure")) + 2].split(" | ")[0].endswith(" free"))(
-                      untip((setattr(fanless, "disk", None), fanless.body_lines(time.time(), up))[1])), False),
+            check("disk: beside the RAM heading in its colour, no card of its own, not on the RAM note", (lambda ls: (ls[next(i for i, line in enumerate(ls) if line.startswith("RAM pressure")) + 1].startswith("| image=@disk "),
+                      ls[next(i for i, line in enumerate(ls) if line.startswith("RAM pressure")) + 1].endswith(" beside=true"), any(line.startswith("Disk") for line in ls), any("disk" in line for line in ls if line.startswith("Last 10 min · peak"))))(
+                      untip((setattr(fanless, "disk", (22.4, 494.4)), fanless.body_lines(time.time(), up))[1])), (True, True, False, False)),
+            check("the disk drawing: its text and colour, a new key when either changes", [fanless.drawers(time.time())["@disk"][0] for fanless.disk in ((22.4, 494.4), (9.47, 494.4))],
+                  [("Disk 22 GB free", p.ORANGE), ("Disk 9.4 GB free", p.RED)]),
+            check("disk unread: the RAM heading alone", (lambda ls: (any(line.startswith("| image=@disk") for line in ls), "@disk" in fanless.drawers(time.time())))(
+                      untip((setattr(fanless, "disk", None), fanless.body_lines(time.time(), up))[1])), (False, False)),
             check("heat: on the fan line with fans; its own section, with the no-fan note, without", (any("Heat:" in line for line in untip(fanned.body.split("\n"))), "No fan:" in fanned.body, "Heat: fair" in fanless.body, "No fan:" in fanless.body, fanless.body.split("\n")[0].startswith("Delay ")),
                   (False, False, True, True, True))]
 
@@ -394,6 +398,16 @@ placed = []
 beside_card = cards.render(["GPU 7% busy | size=13", "▁▂▃ | font=Menlo size=12 color=#30d158", "| image=@gpu width=60 height=14 beside=true", "note | size=11"],
                            {"@gpu": ((1,), lambda view, dark: placed.append((view.x, view.y, view.width, view.height)))}, True, atlas)
 alone_card = cards.render(["GPU 7% busy | size=13", "▁▂▃ | font=Menlo size=12 color=#30d158", "note | size=11"], {}, True, atlas)
+head_placed = []
+head_card = cards.render(["RAM pressure 57% · warning | size=13 color=#ffd60a", "| image=@disk width=110 height=18 beside=true", "note | size=11"],
+                         {"@disk": ((1,), lambda view, dark: head_placed.append((view.x, view.y, view.width, view.height, view.font is atlas["head"])))}, True, atlas)
+head_alone = cards.render(["RAM pressure 57% · warning | size=13 color=#ffd60a", "note | size=11"], {}, True, atlas)
+long_head = cards.render(["RAM pressure 57% · warning and a heading far too long to share its line with anything | size=13 tooltip=x", "| image=@disk width=110 height=18 beside=true"],
+                         {"@disk": ((1,), lambda view, dark: head_placed.append((view.x, view.y, view.width, view.height, None)))}, True, atlas)
+results += [check("a drawing beside a heading: on its line after the text and the gap, in its font, no extra height",
+                  (head_placed[0][0], head_placed[0][1], head_placed[0][2:], head_card[2] == head_alone[2]),
+                  (round(cards.PAD_X * 2 + cards._width("RAM pressure 57% · warning", atlas["head"]) + cards.BESIDE_GAP * 2), (cards.MARGIN + cards.PAD_Y) * 2, (220, 36, True), True)),
+            check("a long heading is cut short to leave room for the drawing and the ⓘ", head_placed[1][0] + head_placed[1][2] <= (cards.WIDTH - cards.PAD_X - cards.INFO_D - cards.INFO_GAP) * 2, True)]
 results += [check("a drawing beside a row: right of its 3 bars after the gap, bottoms level, no extra height",
                   (placed[0][0], placed[0][2:], beside_card[2] == alone_card[2]),
                   ((cards.PAD_X + 3 * (cards.BAR_W + cards.BAR_GAP) + cards.BESIDE_GAP) * 2, (120, 28), True))]

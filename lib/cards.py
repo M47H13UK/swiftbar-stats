@@ -4,7 +4,8 @@ The monitor writes each section as plain SwiftBar lines (pressure_monitor.body_l
 checks read. assemble() turns every section into one card: its heading, text, notes, 10-minute bars
 (the lines of ▁▂▃ blocks) and drawings (lines `| image=@name`, drawn by the given drawers), inside a
 rounded border. A drawing line with `beside=true` sits on the same row as the line before it, to its
-right. A line with a submenu stays a native menu row after its card, and a card takes its section's
+right: after a row of bars, bottoms level; after a line of text, on that line in its font (a second
+colour on a heading). A line with a submenu stays a native menu row after its card, and a card takes its section's
 first click action (href= or bash=), so the whole card is the button. A card also takes its section's
 first tooltip= and then carries an ⓘ at its top right: macOS shows the tooltip while the pointer rests
 anywhere on the card, since a menu item is one image.
@@ -77,6 +78,8 @@ def render(lines, drawers, dark, atlas):
             item["lines"] = _wrap(item["text"], atlas["note"], inner)
         elif item["kind"] in ("head", "text", "mono"):
             room = (INFO_D + INFO_GAP) * SCALE if info and item is items[0] else 0
+            if item.get("beside"):
+                room += (item["beside"]["width"] + BESIDE_GAP) * SCALE
             item["lines"] = [_fit(item["text"], atlas[item["kind"]], inner - room)]
     height = (2 * (MARGIN + PAD_Y)) * SCALE + sum(_height(item, atlas) for item in items)
     canvas = chart.Canvas(WIDTH * SCALE, height, atlas["text"], background=colours["card"])
@@ -92,6 +95,10 @@ def render(lines, drawers, dark, atlas):
             for text in item["lines"]:
                 canvas.text(left, y, text, item["colour"], font)
                 y += font["height"]
+            beside = item.get("beside")
+            if beside and beside["name"] in drawers:          # on the last line, after its text, in its font
+                x = left + canvas.text_width(item["lines"][-1], font) + BESIDE_GAP * SCALE
+                drawers[beside["name"]][1](chart.View(canvas, x, y - font["height"], beside["width"] * SCALE, font["height"], font), dark)
         elif kind == "bars":
             row = _height(item, atlas) - DRAWING_GAP * SCALE
             for i, character in enumerate(item["text"]):

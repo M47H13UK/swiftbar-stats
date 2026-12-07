@@ -16,8 +16,9 @@ Cores  = each core's use and the CPU and GPU watts (lib/cores.py), drawn as colu
 Fans   = each fan's speed against its highest and the heat state, on a Mac that has fans: the first line.
 Temp   = the chip's hottest reading against THROTTLE_C: the CPU card's second line where the SMC has it.
 Disk   = free space on the startup disk (the APFS container all its volumes share), read by the worker:
-         a part of its own colour at the end of the menu bar pill under DISK_SHOW_GB, and on the RAM card's
-         last line, which adds no height: the dropdown has no room for another card on a 14-inch screen.
+         a part of its own colour at the end of the menu bar pill under DISK_SHOW_GB, and beside the RAM
+         card's heading in the same colour, which adds no height: the dropdown has no room for another card
+         on a 14-inch screen.
 
 Threads: the main loop ticks once a second and only reads counters and writes to SwiftBar. Everything
 that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
@@ -1117,6 +1118,10 @@ class Monitor:
     def drawers(self, now):
         """{name: (key, draw(view, dark))} for the drawings in the cards; a key changes when the drawing does."""
         drawers = {}
+        disk = self.disk_text()
+        if disk:
+            rgb = tuple(int(disk[1][i:i + 2], 16) for i in (1, 3, 5))
+            drawers["@disk"] = (disk, lambda view, dark: view.text(0, 0, disk[0], rgb))
         groups = self.core_column_groups()
         if groups:
             drawers["@cores"] = ((repr(groups),), lambda view, dark: core_chart.draw_columns(view, groups, dark))
@@ -1136,6 +1141,17 @@ class Monitor:
                 view, timeline, LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S, dark, axis=False))
             drawers["@power"] = ((report["computed_at"],), lambda view, dark: chart.draw_power(view, timeline, dark))
         return drawers
+
+    def disk_text(self):
+        """The disk's part of the RAM card's heading, ("Disk 33 GB free", colour), or None before a reading."""
+        return None if self.disk is None else ("Disk %s free" % fmt_gb(self.disk[0]), disk_color(self.disk[0]))
+
+    def disk_heading(self):
+        """The drawing line that puts disk_text beside the RAM heading, in the heading's font; [] without it."""
+        atlas, text = pill.load_atlas(), self.disk_text()
+        if atlas is None or text is None:
+            return []
+        return [drawing_line("@disk", (math.ceil(cards._width(text[0], atlas["head"]) / cards.SCALE), atlas["head"]["height"] // cards.SCALE), " beside=true")]
 
     def core_column_groups(self):
         """The CPU columns core_chart draws, one group per core type. None before a reading."""
@@ -1223,17 +1239,17 @@ class Monitor:
         lines.append("---")
         memory = self.memory
         if memory is None:
-            lines.append("RAM pressure unavailable | %s%s" % (MUTED, tip(RAM_TIP)))
+            lines += ["RAM pressure unavailable | %s%s" % (MUTED, tip(RAM_TIP))] + self.disk_heading()
         else:
             level_name, level_color = MEMORY_LEVELS.get(memory["level"], ("unknown", ORANGE))
             swapping = swap_rate(samples, SWAP_WINDOW_S)
             lines += [
                 "RAM pressure %d%% · %s | color=%s size=13%s" % (memory["pressure"], level_name, level_color, tip(RAM_TIP)),
+            ] + self.disk_heading() + [
                 "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "mem", now, 100), level_color),
-                "Last 10 min · peak %d%% · swap %.1f GB%s%s | size=11 %s" % (
+                "Last 10 min · peak %d%% · swap %.1f GB%s | size=11 %s" % (
                     max(s["mem"] for s in samples if s.get("mem") is not None), memory["swap_used"] / 1e9,
-                    "" if swapping is None else " · swapping %s" % fmt_rate(swapping),
-                    "" if self.disk is None else " · disk %s free" % fmt_gb(self.disk[0]), MUTED),
+                    "" if swapping is None else " · swapping %s" % fmt_rate(swapping), MUTED),
             ]
 
         # Heat, where the fan line does not carry it. A Mac without fans (the M3 Air) cools itself by
