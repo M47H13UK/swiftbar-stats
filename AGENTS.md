@@ -22,5 +22,8 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
 - Never start SwiftBar with a bare `open` from an agent shell: use `bin/restart-swiftbar`, which drops
   T3's variables (T3 kills processes that carry them when the thread goes idle).
 - The dropdown must fit the screen of the 14-inch Pro and the 13-inch Air without scrolling: measure the
-  card heights before adding a section.
+  card heights before adding a section. Measured 2026-12-07: the Pro (1512 x 982 pt) has 949 pt below the
+  menu bar; its cards sum to 808 pt, plus about 117 pt of menu rows and padding, so about 24 pt is left,
+  and a delay footnote takes 15 of them. A new card (38 pt or more) does not fit there: add a line to an
+  existing card instead, or free the space first.
 - Each card's first line carries a `tooltip=` (the ⓘ): update its text when the card's meaning changes.
