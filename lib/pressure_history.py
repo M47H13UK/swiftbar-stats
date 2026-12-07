@@ -40,7 +40,7 @@ SAMPLE_GAP_S = 15      # with no recorded gap, a longer wait between samples mea
 DEFAULT_WEIGHT_S = 5   # time credited to a sample whose gap is unknown and not measurable
 TIMELINE_S = 48 * 3600
 TIMELINE_BUCKET_S = 1200
-SUMMARY_VERSION = 7
+SUMMARY_VERSION = 8   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
 
 OLD_SAMPLE_S = 5       # before the delay column, a sample was due this long after the previous one
 DELAY_HIGH_S = 5
