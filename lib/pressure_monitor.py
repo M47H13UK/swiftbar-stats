@@ -854,7 +854,8 @@ def power_use_lines(timeline, watts_now):
         parts += ["average %s" % fmt_watts(timeline["power_mean"]),
                   "peak %s" % fmt_watts(max(w for w in timeline["power_peaks"] if w is not None))]
         if timeline["power_since"] - timeline["start"] > timeline["bucket_s"]:
-            parts.append("since %s" % time.strftime("%a %d %b %H:%M", time.localtime(timeline["power_since"])).replace(" 0", " "))
+            since = time.localtime(timeline["power_since"])
+            parts.append("since %s %d %s" % (time.strftime("%a", since), since.tm_mday, time.strftime("%b %H:%M", since)))
     else:
         parts.append("nothing recorded yet")
     return ["%s | size=12 %s" % (" · ".join(parts), TEXT), drawing_line("@power", (chart.WIDTH, chart.POWER_HEIGHT))]

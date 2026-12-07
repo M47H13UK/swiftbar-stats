@@ -408,7 +408,7 @@ results += [check("the power chart draws its bars, and an empty one only its fra
                 drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, ptl)) > drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, empty_power)) + 500,
                 drawn((chart.WIDTH, chart.POWER_HEIGHT), lambda v: chart.draw_power(v, empty_power, dark=False)) > 0), (True, True))]
 card = p.power_use_lines(ptl, 21.24)
-since_text = time.strftime("%a %d %b %H:%M", time.localtime(P0 + B)).replace(" 0", " ")
+since_text = (lambda t: "%s %d %s" % (time.strftime("%a", t), t.tm_mday, time.strftime("%b %H:%M", t)))(time.localtime(P0 + B))
 results += [check("power line: the watts now, the 48 h average and peak, and since when they are recorded", card[0],
                   "Power use 21 W now · average %s · peak 95 W · since %s | size=12 %s" % (p.fmt_watts(ptl["power_mean"]), since_text, p.TEXT)),
             check("power chart: a drawing of its own size, with no click action of its own", (card[1].startswith("| image=@power "), "height=%d" % chart.POWER_HEIGHT in card[1], "href" in card[1]), (True, True, False)),
