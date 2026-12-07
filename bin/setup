@@ -1,0 +1,17 @@
+#!/bin/sh
+# Make this folder SwiftBar's home: build the glyph helper, point SwiftBar at Plugins/ and restart it.
+# Run it once after cloning, and again after a pull that changes src/pill.swift.
+set -eu
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+home="$(cd "$HOME/Library/Application Support" && pwd -P)/SwiftBar"
+if [ "$here" != "$home" ]; then
+  echo "This repo must live at: $home" >&2
+  exit 1
+fi
+swiftc -O "$here/src/pill.swift" -o "$here/bin/pill"
+defaults write com.ameba.SwiftBar PluginDirectory "$here/Plugins"
+if ! sudo -n -l /usr/bin/powermetrics --samplers cpu_power -i 5000 -f plist >/dev/null 2>&1; then
+  echo "Optional, for CPU watts: run 'sudo visudo -f /etc/sudoers.d/swiftbar-powermetrics' and add this line:"
+  echo "  $(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics --samplers cpu_power -i 5000 -f plist"
+fi
+"$here/bin/restart-swiftbar"
