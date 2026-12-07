@@ -445,9 +445,9 @@ results += [check("in the dropdown the power line sits in the 48-hour card, unde
 heads = [line for line in mlines if line != "---" and (mlines.index(line) == 0 or mlines[mlines.index(line) - 1] == "---")]
 results += [check("every section's first line carries a tooltip", [line.split(" | ")[0][:20] for line in heads if ' tooltip="' not in line], []),
             check("tooltips have no double quote inside and break lines with \\n", all(line.split(' tooltip="', 1)[1].count('"') == 1 and "\\n" in line for line in heads), True),
-            check("the CPU tooltip names this Mac's cores", "%d cores: above a load of %d" % (metered.cores, metered.cores) in next(line for line in heads if line.startswith("CPU load")), True),
-            check("tooltips stay short: at most 7 lines, none over 80 characters", [name for name in dir(p) if name.endswith("_TIP") and (
-                len(getattr(p, name).split("\n")) > 7 or max(len(line) for line in getattr(p, name).split("\n")) > 80)], []),
+            check("the CPU tooltip names this Mac's cores", "%d cores: above %d, tasks wait" % (metered.cores, metered.cores) in next(line for line in heads if line.startswith("CPU load")), True),
+            check("tooltips stay short: at most 7 lines, none longer than TIP_LINE_MAX (macOS wraps longer ones)", [name for name in dir(p) if name.endswith("_TIP") and (
+                len(getattr(p, name).split("\n")) > 7 or max(len(line) for line in getattr(p, name).replace("%d", "99").split("\n")) > p.TIP_LINE_MAX)], []),
             check("quoted parameters keep their spaces and their \\n, as SwiftBar reads them", cards.parse('Text | color=#1 tooltip="a b\\nc · d" size=11 x=\'e f\''),
                   ("Text", {"color": "#1", "tooltip": "a b\\nc · d", "size": "11", "x": "e f"})),
             check("an unclosed quote runs to the end of the line", cards.parse('T | tooltip="a b'), ("T", {"tooltip": "a b"}))]
