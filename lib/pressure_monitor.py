@@ -15,6 +15,9 @@ Cores  = each core's use and the CPU and GPU watts (lib/cores.py), drawn as colu
          CPU watts are Apple's powermetrics figure, through a sudoers rule for that one command.
 Fans   = each fan's speed against its highest and the heat state, on a Mac that has fans: the first line.
 Temp   = the chip's hottest reading against THROTTLE_C: the CPU card's second line where the SMC has it.
+Disk   = free space on the startup disk (the APFS container all its volumes share), read by the worker:
+         a part of its own colour at the end of the menu bar pill under DISK_SHOW_GB, and on the RAM card's
+         last line, which adds no height: the dropdown has no room for another card on a 14-inch screen.
 
 Threads: the main loop ticks once a second and only reads counters and writes to SwiftBar. Everything
 that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
@@ -24,6 +27,7 @@ history files, the 48-hour summary and chart, and the question to the window ser
 import collections
 import ctypes
 import json
+import math
 import os
 import queue
 import re
@@ -69,6 +73,12 @@ FAN_OFF_RPM = 100        # slower than this a fan counts as stopped
 THROTTLE_C = 110
 TEMP_ORANGE, TEMP_RED = 85, 95   # percent of THROTTLE_C
 PASS_THROUGH_W = 1.0     # less than this into or out of the battery while plugged in: the Mac runs on the charger alone
+# Free disk space, in decimal GB as Finder reports it. The menu bar shows it only under DISK_SHOW_GB:
+# on the 2026 Air free space sat between 15 and 45 GB most days, and a 30 GB drop within an hour has
+# happened, so 30 GB still warns about an hour before the 8 GB at which the owner's test runs refuse.
+DISK_SHOW_GB = 30
+DISK_RED_GB = 15
+DISK_REFRESH_S = 30
 
 # SwiftBar keeps every byte a streamable plugin has written until the plugin restarts. Ask it to
 # restart this one once that is worth freeing, preferably while the Mac is calm.
@@ -153,7 +163,8 @@ to free memory (as Activity Monitor).
 
 • Green normal · yellow · red critical
 • Swap: memory moved to the SSD
-• Steady swapping slows the Mac"""
+• Steady swapping slows the Mac
+• Disk: menu bar < %d GB, red < %d GB""" % (DISK_SHOW_GB, DISK_RED_GB)
 HEAT_TIP = """Heat: macOS's own thermal state.
 
 • Nominal and fair are normal
@@ -273,6 +284,15 @@ def swap_bytes():
         return (stats.swapins + stats.swapouts) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, AttributeError, ValueError):
         return None
+
+
+def disk_space():
+    """(free GB, total GB) of the startup disk, or None. Free is what an app may still write, as Finder shows."""
+    try:
+        stats = os.statvfs("/")
+    except OSError:
+        return None
+    return stats.f_bavail * stats.f_frsize / 1e9, stats.f_blocks * stats.f_frsize / 1e9
 
 
 def thermal_state():
@@ -591,6 +611,10 @@ def gpu_color(busy):
     return GREEN if busy < 70 else ORANGE if busy < 90 else RED
 
 
+def disk_color(free_gb):
+    return GREEN if free_gb >= DISK_SHOW_GB else ORANGE if free_gb >= DISK_RED_GB else RED
+
+
 def fan_color(share):
     """By the fastest fan's share of its highest speed."""
     return GREEN if share < FAN_YELLOW else YELLOW if share < FAN_ORANGE else ORANGE if share < FAN_RED else RED
@@ -675,6 +699,15 @@ def fmt_delay(seconds):
     return "%dm" % (seconds // 60)
 
 
+def fmt_gb(value):
+    """Disk space rounded down, so the menu bar never shows more than is free: "9.9 GB", "29 GB", "1.9 TB"."""
+    if value >= 1000:
+        return "%.1f TB" % (math.floor(value / 100) / 10)
+    if value < 10:
+        return "%.1f GB" % (math.floor(value * 10) / 10)
+    return "%d GB" % value
+
+
 def fmt_seconds(seconds):
     return "%.1f s" % seconds if seconds < 9.95 else "%d s" % round(seconds)
 
@@ -697,16 +730,24 @@ def pill_text(load, delay, charger_w=None):
     return " · ".join(parts)
 
 
-def header_line(load, delay, charger_w=None):
-    """The menu bar item: a pill filled with the delay colour, or coloured-dot text if it can't be drawn."""
-    text, colour = pill_text(load, delay, charger_w), delay_color(delay)
+def disk_segment(disk):
+    """The menu bar pill's disk part, (text, colour), while free space is under DISK_SHOW_GB; else None."""
+    if disk is None or disk[0] >= DISK_SHOW_GB:
+        return None
+    return fmt_gb(disk[0]), disk_color(disk[0])
+
+
+def header_line(load, delay, charger_w=None, disk=None):
+    """The menu bar item: one pill filled with the delay colour, then `disk` (disk_segment) in its own colour.
+    Coloured-dot text if the pill can't be drawn."""
+    parts = [(pill_text(load, delay, charger_w), delay_color(delay))] + ([disk] if disk else [])
     try:
-        image = pill.render(text, colour)
+        image = pill.render_segments(parts)
     except Exception:  # noqa: BLE001 - the number must show even if the pill cannot be drawn
         image = None
     if image:
         return "| image=%s dropdown=false" % image
-    return ":circle.fill: %s | sfcolor=%s dropdown=false" % (text, colour)
+    return ":circle.fill: %s | sfcolor=%s dropdown=false" % (" · ".join(text for text, _ in parts), parts[0][1])
 
 
 def sparkline(samples, key, now, top):
@@ -948,7 +989,7 @@ class Monitor:
         self.watt_readings = []                            # charger watts once a tick, averaged by sample()
         self.system_readings = []                          # the whole Mac's watts once a tick, the same way
         self.fans = None                                   # [(rpm, max rpm)]; [] without fans; None unknown
-        self.header = None                                 # (text, colour) of the menu bar item
+        self.header = None                                 # (text, colour, disk part) of the menu bar item
         self.header_text = None                            # its SwiftBar line
         self.body_card_version = 0                         # card_version that body was made from
         self.body = None                                   # the dropdown for the latest reading
@@ -960,6 +1001,7 @@ class Monitor:
         self.probes = collections.deque(maxlen=64)         # (awake seconds at the end, how long the start took)
         self.probe_started = None
         self.gpu = (None, None)
+        self.disk = None                                   # (free GB, total GB) of the startup disk
         self.gpu_w = None                                  # GPU watts between the last two energy readings
         self.cpu_power = None                              # cores.CpuPower, started by run()
         self.energy_reading = None                         # (joules by counter, awake seconds) of the last reading
@@ -1016,9 +1058,10 @@ class Monitor:
         delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, now_up - DELAY_WINDOW_S)
         load = self.samples[-1]["load"]
         charger_w = self.charger_w()
-        header = (pill_text(load, delay, charger_w), delay_color(delay))
+        disk = disk_segment(self.disk)
+        header = (pill_text(load, delay, charger_w), delay_color(delay), disk)
         if header != self.header:
-            self.header, self.header_text = header, header_line(load, delay, charger_w)
+            self.header, self.header_text = header, header_line(load, delay, charger_w, disk)
             self.body = None                             # the delay section follows the menu bar item
         if self.card_version != self.body_card_version:
             self.body = None                             # the worker drew new cards
@@ -1187,9 +1230,10 @@ class Monitor:
             lines += [
                 "RAM pressure %d%% · %s | color=%s size=13%s" % (memory["pressure"], level_name, level_color, tip(RAM_TIP)),
                 "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "mem", now, 100), level_color),
-                "Last 10 min · peak %d%% · swap %.1f GB%s | size=11 %s" % (
+                "Last 10 min · peak %d%% · swap %.1f GB%s%s | size=11 %s" % (
                     max(s["mem"] for s in samples if s.get("mem") is not None), memory["swap_used"] / 1e9,
-                    "" if swapping is None else " · swapping %s" % fmt_rate(swapping), MUTED),
+                    "" if swapping is None else " · swapping %s" % fmt_rate(swapping),
+                    "" if self.disk is None else " · disk %s free" % fmt_gb(self.disk[0]), MUTED),
             ]
 
         # Heat, where the fan line does not carry it. A Mac without fans (the M3 Air) cools itself by
@@ -1302,6 +1346,8 @@ class Monitor:
             now, now_up = time.time(), awake_seconds()
             try:
                 # First the chores that start no program, then the ones that can hang on starting one.
+                if every("disk", DISK_REFRESH_S, now_up):
+                    self.disk = disk_space()
                 if every("report", REPORT_REFRESH_S, now_up):
                     try:
                         report = history.summary(now)
@@ -1369,7 +1415,7 @@ class Monitor:
                                 and "delay" in s]
         except (OSError, ValueError, KeyError, TypeError):
             self.samples = []
-        self.memory, self.heat = memory_stats(), thermal_state()
+        self.memory, self.heat, self.disk = memory_stats(), thermal_state(), disk_space()
 
 
 def save_text(path, text):

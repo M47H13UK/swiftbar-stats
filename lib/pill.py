@@ -21,31 +21,53 @@ ATLAS_VERSION = 8   # keep in step with atlasVersion in src/pill.swift
 INK = (28, 28, 30)
 PAD_X = 8     # px at 2x = 4 pt either side
 RADIUS = 8    # px corner radius = 4 pt
+SEGMENT_GAP = 2   # px = 1 pt of clear space between two segments of one pill
 
 _atlas = None
 
 
 def render(text, fill_hex):
     """Base64 PNG of `text` on a `fill_hex` pill, or None if it can't be drawn."""
+    return render_segments([(text, fill_hex)])
+
+
+def render_segments(parts):
+    """Base64 PNG of one pill made of (text, fill_hex) segments side by side, or None if it can't be drawn.
+
+    Only the pill's outer corners are round, and SEGMENT_GAP clear pixels part one segment from the next,
+    so the pill reads as one item with each segment in its own colour.
+    """
     atlas = load_atlas()
-    if atlas is None or any(character not in atlas["glyphs"] for character in text):
+    if atlas is None or not parts or any(character not in atlas["glyphs"] for text, _ in parts for character in text):
         return None
-    glyphs = [atlas["glyphs"][character] for character in text]
-
-    width = int(math.ceil(PAD_X * 2 + sum(glyph["advance"] for glyph in glyphs)))
     height = atlas["height"]
-    coverage = bytearray(width * height)
-    x = PAD_X
-    for glyph in glyphs:
-        _blit(coverage, width, height, glyph, int(round(x)) - glyph["left"])
-        x += glyph["advance"]
+    segments, width = [], 0
+    for text, fill_hex in parts:
+        glyphs = [atlas["glyphs"][character] for character in text]
+        if segments:
+            width += SEGMENT_GAP
+        segment_width = int(math.ceil(PAD_X * 2 + sum(glyph["advance"] for glyph in glyphs)))
+        segments.append((width, segment_width, glyphs, tuple(int(fill_hex[i:i + 2], 16) for i in (1, 3, 5))))
+        width += segment_width
 
-    fill = tuple(int(fill_hex[i:i + 2], 16) for i in (1, 3, 5))
+    coverage = bytearray(width * height)
+    fills = [None] * width               # each column's fill; None in a gap
+    for start, segment_width, glyphs, fill in segments:
+        x = start + PAD_X
+        for glyph in glyphs:
+            _blit(coverage, width, height, glyph, int(round(x)) - glyph["left"])
+            x += glyph["advance"]
+        fills[start:start + segment_width] = [fill] * segment_width
+
     raw = bytearray()
     for y in range(height):
         raw.append(0)  # PNG filter: none
         row = y * width
         for x in range(width):
+            fill = fills[x]
+            if fill is None:
+                raw += bytes(4)
+                continue
             a = coverage[row + x] / 255
             raw += bytes((
                 int(fill[0] + (INK[0] - fill[0]) * a + 0.5),

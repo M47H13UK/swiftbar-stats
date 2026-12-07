@@ -49,7 +49,7 @@ func glyphs(_ characters: String, font: NSFont, heightPt: CGFloat) -> [String: A
     return result
 }
 
-// Menu bar pills: 11 pt semibold on a 16 pt tall pill. Free space ("92 GB") and load with delay and charger ("600 · 2s · 54W").
+// Menu bar pill: 11 pt semibold on a 16 pt tall pill. Load with delay and charger ("600 · 2s · 54W"), then free disk space when low ("9.5 GB").
 let pillHeightPt: CGFloat = 16
 let pillGlyphs = glyphs("0123456789. GBT·smW", font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), heightPt: pillHeightPt)
 

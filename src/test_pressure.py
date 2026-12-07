@@ -12,10 +12,6 @@ import pressure_history as h
 import pressure_monitor as p
 import core_chart
 import cores
-import importlib.util
-_spec = importlib.util.spec_from_file_location("disk_plugin", os.path.expanduser("~/Library/Application Support/SwiftBar/Plugins/disk.30s.py"))
-disk = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(disk)
 
 def check(name, got, want):
     ok = abs(got - want) < 0.005 if isinstance(want, float) else got == want
@@ -111,7 +107,7 @@ results += [check("delay: worst of timer and probe in the window", p.worst_delay
             check("menu bar text", [p.pill_text(4.23, 0.2), p.pill_text(1000, 0.99), p.pill_text(600, 2.4), p.pill_text(510, 45), p.pill_text(378, 1213)], ["4.2", "1000", "600 · 2s", "510 · 45s", "378 · 20m"]),
             check("menu bar colour follows the delay, not the load", [p.delay_color(v) for v in (0, 0.99, 1, 4.99, 5, 300)], [p.GREEN, p.GREEN, p.ORANGE, p.ORANGE, p.RED, p.RED]),
             check("every menu bar text can be drawn as a pill", [p.header_line(load, delay).startswith("| image=") for load, delay in ((4.2, 0), (600, 2.4), (378, 1213))], [True] * 3),
-            check("without the pill the text still shows", (setattr(p.pill, "render", lambda *a: None), p.header_line(600, 2.4), setattr(p.pill, "render", __import__("importlib").reload(p.pill).render))[1], ":circle.fill: 600 · 2s | sfcolor=%s dropdown=false" % p.ORANGE)]
+            check("without the pill the text still shows", (setattr(p.pill, "render_segments", lambda *a: None), p.header_line(600, 2.4), setattr(p.pill, "render_segments", __import__("importlib").reload(p.pill).render_segments))[1], ":circle.fill: 600 · 2s | sfcolor=%s dropdown=false" % p.ORANGE)]
 lines = p.delay_lines([{"t": 1000.0, "delay": 0.01}, {"t": 1005.0, "delay": 7.0}], 1006.0, 7.0, 0.02, 7.0)
 calm = p.delay_lines([{"t": 1000.0, "delay": 0.01}, {"t": 1005.0, "delay": 0.4}], 1006.0, 0.4, 0.02, 0.4)
 results += [check("dropdown delay line", untip(lines[0]), "Delay 7.0 s · running very late | color=%s size=13" % p.RED),
@@ -122,11 +118,44 @@ results += [check("dropdown delay line", untip(lines[0]), "Delay 7.0 s · runnin
 results += [check("menu bar text with the charger", [p.pill_text(4.23, 0.2, 54.4), p.pill_text(600, 2.4, 12.6), p.pill_text(4.2, 0, None)],
                   ["4.2 · 54W", "600 · 2s · 13W", "4.2"]),
             check("the charger can be drawn in the pill", [p.header_line(4.2, 0, w).startswith("| image=") for w in (54.4, 5, 100)], [True] * 3),
-            check("the disk pill label: TB from 100 GB, GB below", [disk.pill_label(v) for v in (1517, 900, 100, 99.4, 42, 9.47)],
-                  ["1.5 TB", "0.9 TB", "0.1 TB", "99 GB", "42 GB", "9.5 GB"]),
-            check("the disk pill can be drawn", [bool(p.pill.render(t, p.GREEN)) for t in ("1.5 TB", "42 GB", "9.5 GB")], [True] * 3),
             check("a character outside the atlas: no pill", p.pill.render("4.2 · ⚡54W", p.GREEN), None),
-            check("without the pill the charger still shows", (setattr(p.pill, "render", lambda *a: None), p.header_line(4.2, 0, 54.4), setattr(p.pill, "render", __import__("importlib").reload(p.pill).render))[1], ":circle.fill: 4.2 · 54W | sfcolor=%s dropdown=false" % p.GREEN)]
+            check("without the pill the charger still shows", (setattr(p.pill, "render_segments", lambda *a: None), p.header_line(4.2, 0, 54.4), setattr(p.pill, "render_segments", __import__("importlib").reload(p.pill).render_segments))[1], ":circle.fill: 4.2 · 54W | sfcolor=%s dropdown=false" % p.GREEN)]
+
+# ---- free disk space: a part of the menu bar pill when low, and a card
+def pill_size(b64):
+    data = base64.b64decode(b64)
+    return struct.unpack(">II", data[16:24])
+def pill_pixels(b64):
+    """RGBA rows of a pill PNG drawn by lib/pill.py (8-bit RGBA, filter none)."""
+    import zlib
+    data, at, idat = base64.b64decode(b64), 8, b""
+    while at < len(data):
+        size, kind = struct.unpack(">I4s", data[at:at + 8])
+        if kind == b"IDAT":
+            idat += data[at + 8:at + 8 + size]
+        at += 12 + size
+    width, height = pill_size(b64)
+    raw = zlib.decompress(idat)
+    return [raw[y * (width * 4 + 1) + 1:(y + 1) * (width * 4 + 1)] for y in range(height)]
+one, two = p.pill.render("1.4 · 8W", p.GREEN), p.pill.render("22 GB", p.ORANGE)
+split = p.pill.render_segments([("1.4 · 8W", p.GREEN), ("22 GB", p.ORANGE)])
+gap_x = pill_size(one)[0]
+middle = pill_pixels(split)[pill_size(split)[1] // 2]
+results += [check("disk space rounded down: GB under 10 with a decimal, whole GB, TB from 1000 GB", [p.fmt_gb(v) for v in (9.97, 9.0, 29.9, 494.4, 1517, 1999)],
+                  ["9.9 GB", "9.0 GB", "29 GB", "494 GB", "1.5 TB", "1.9 TB"]),
+            check("disk colour: green from 30 GB, orange from 15 GB, red under", [p.disk_color(v) for v in (494, 30, 29.9, 15, 14.9, 0)], [p.GREEN, p.GREEN, p.ORANGE, p.ORANGE, p.RED, p.RED]),
+            check("menu bar disk part: none from 30 GB or unread, else free space in its colour", [p.disk_segment(d) for d in ((33.0, 494.4), (30.0, 494.4), (29.6, 494.4), (9.47, 494.4), None)],
+                  [None, None, ("29 GB", p.ORANGE), ("9.4 GB", p.RED), None]),
+            check("one pill of two parts: as wide as both and the gap, the gap clear, each part its own colour",
+                  (pill_size(split)[0], middle[(gap_x - 1) * 4:gap_x * 4 - 1], middle[(gap_x) * 4 + 3], middle[(gap_x + 2) * 4:(gap_x + 2) * 4 + 3]),
+                  (pill_size(one)[0] + p.pill.SEGMENT_GAP + pill_size(two)[0], bytes((0x30, 0xd1, 0x58)), 0, bytes((0xff, 0x9f, 0x0a)))),
+            check("a one-part pill is drawn as before", p.pill.render_segments([("1.4 · 8W", p.GREEN)]), one),
+            check("the menu bar draws the disk part in the same pill", [p.header_line(4.2, 0, 8, disk).startswith("| image=") for disk in (("29 GB", p.ORANGE), ("9.4 GB", p.RED))], [True, True]),
+            check("the disk part makes the pill wider, not a second item", pill_size(p.header_line(4.2, 0, 8, ("29 GB", p.ORANGE))[8:].split(" ")[0])[0] > pill_size(p.header_line(4.2, 0, 8)[8:].split(" ")[0])[0], True),
+            check("without the pill the disk part still shows, in the delay colour's text", (setattr(p.pill, "render_segments", lambda *a: None), p.header_line(4.2, 0, 8, ("9.4 GB", p.RED)), setattr(p.pill, "render_segments", __import__("importlib").reload(p.pill).render_segments))[1],
+                  ":circle.fill: 4.2 · 8W · 9.4 GB | sfcolor=%s dropdown=false" % p.GREEN),
+            check("the RAM note with free disk space stays one line at its widest", cards._width("Last 10 min · peak 100% · swap 99.9 GB · swapping 99 MB/s · disk 9.9 GB free", p.pill.load_atlas()["note"]) <= (cards.WIDTH - 2 * cards.PAD_X) * cards.SCALE, True),
+            check("the startup disk is read", (lambda d: d is not None and 0 <= d[0] <= d[1])(p.disk_space()), True)]
 watt_samples = [{"t": 1000.0, "w": 0.0}, {"t": 1300.0, "w": 58.0}, {"t": 1595.0, "w": 54.0}]
 charging = {"plugged": True, "charging": True, "full": False, "percent": 78, "rating": 65, "battery_w": 1.07}
 lines = p.power_lines(watt_samples, 1600.0, 54.2, charging)
@@ -196,7 +225,7 @@ body = first[0].decode().split("\n")
 results += [check("first tick sends one menu and one separator", (len(first), first[1], first[0].endswith(b"\n")), (2, p.STREAM_SEPARATOR, True)),
             check("menu has the menu bar line, then the dropdown", (body[0].startswith("| image="), body[1], body[2].startswith("Delay ")), (True, "---", True)),
             check("an unchanged menu is not sent again", unchanged, 2),
-            check("a hanging start turns the item red with the delay", (monitor.header, len(sent)), (("%s · 30s" % p.fmt_load(monitor.samples[-1]["load"]), p.RED), 4)),
+            check("a hanging start turns the item red with the delay", (monitor.header, len(sent)), (("%s · 30s" % p.fmt_load(monitor.samples[-1]["load"]), p.RED, None), 4)),
             check("one history row queued per reading, with the delay and the watts", (monitor.rows.qsize(), sorted(monitor.rows.queue[0][2])), (1, ["delay", "gap", "heat", "level", "mem", "power", "swap"])),
             check("without the SMC's system watts, on battery: the battery's watts", (monitor.samples[-1]["mw"], monitor.rows.queue[0][2]["power"]), (5.0, 5.0))]
 monitor.menu_windows = (2, up + 6.5)                                # a submenu was seen open half a second ago
@@ -325,6 +354,10 @@ results += [check("with fans: fans and heat open the dropdown on one line", unti
             check("the GPU section comes right after the CPU's, before the 48 hours; the CPU columns are the CPU's only",
                   (cpu_at < gpu_at < next(i for i, line in enumerate(lines) if line.startswith("Last 48 hours")),
                    lines[gpu_at - 1], [group["label"] for group in fanned.core_column_groups()][-1] != "GPU"), (True, "---", True)),
+            check("disk: on the RAM card's last line, no card of its own", (lambda ls: (ls[next(i for i, line in enumerate(ls) if line.startswith("RAM pressure")) + 2].split(" | ")[0].endswith(" · disk 22 GB free"), any(line.startswith("Disk") for line in ls)))(
+                      untip((setattr(fanless, "disk", (22.4, 494.4)), fanless.body_lines(time.time(), up))[1])), (True, False)),
+            check("disk unread: the RAM line as before", (lambda ls: ls[next(i for i, line in enumerate(ls) if line.startswith("RAM pressure")) + 2].split(" | ")[0].endswith(" free"))(
+                      untip((setattr(fanless, "disk", None), fanless.body_lines(time.time(), up))[1])), False),
             check("heat: on the fan line with fans; its own section, with the no-fan note, without", (any("Heat:" in line for line in untip(fanned.body.split("\n"))), "No fan:" in fanned.body, "Heat: fair" in fanless.body, "No fan:" in fanless.body, fanless.body.split("\n")[0].startswith("Delay ")),
                   (False, False, True, True, True))]
 

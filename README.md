@@ -4,8 +4,8 @@ Menu bar stats for Apple silicon Macs, as [SwiftBar](https://github.com/swiftbar
 
 <img src="docs/dropdown.png" alt="The dropdown: fans, delay, CPU load with per-core use, GPU, 48 hours of load and power use, charger, RAM" width="500">
 
-- **Menu bar:** CPU load, coloured by how late the Mac runs small jobs (the delay you feel), with the charger's watts while plugged in; free disk space.
-- **Dropdown:** fans and heat, delay, CPU load with each core's use, chip temperature and watts, GPU, the last 48 hours of load and of the whole Mac's power use, charger and battery, RAM pressure and swap, top processes.
+- **Menu bar:** one item. CPU load, coloured by how late the Mac runs small jobs (the delay you feel), with the charger's watts while plugged in. Under 30 GB of free disk space, the free space joins the end of the pill in its own colour: orange, red under 15 GB.
+- **Dropdown:** fans and heat, delay, CPU load with each core's use, chip temperature and watts, GPU, the last 48 hours of load and of the whole Mac's power use, charger and battery, RAM pressure, swap and free disk space, top processes.
 - **ⓘ on every card:** rest the pointer on a card for what its numbers mean and how they are measured.
 - **History stays on the Mac:** 8 days of readings in `data/pressure/` (not in git). Click the 48-hour card for larger charts with a pointer readout.
 - Draws everything in-process, so the number keeps updating when the Mac is too overloaded to start programs.
