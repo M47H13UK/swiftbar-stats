@@ -1,0 +1,1248 @@
+"""The pressure monitor: one long-running program behind the SwiftBar load item.
+
+It stays running (Plugins/pressure.5s.sh keeps it alive) and streams a new menu to SwiftBar whenever
+something changes. Nothing on the path to the menu bar starts a program or touches the disk, so the
+number keeps refreshing when the Mac is too overloaded to start anything.
+
+Load   = threads running or waiting for a core, averaged over 1 minute. The number in the menu bar.
+Delay  = how late quick things run right now: the slower of this monitor's own 1-second timer and
+         the time a tiny program takes to start, over the last 15 seconds. The menu bar colour.
+Swap, heat = the two causes of slowness that load cannot see.
+Charger = watts coming in from the charger, averaged over SAMPLE_S, written after the load while plugged in.
+Cores  = each core's use and the CPU and GPU watts (lib/cores.py), drawn as columns (lib/core_chart.py).
+         CPU watts are Apple's powermetrics figure, through a sudoers rule for that one command.
+Fans   = each fan's speed against its highest and the heat state, on a Mac that has fans: the first line.
+Temp   = the chip's hottest reading against THROTTLE_C: the CPU card's second line where the SMC has it.
+
+Threads: the main loop ticks once a second and only reads counters and writes to SwiftBar. Everything
+that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
+history files, the 48-hour summary and chart, and the question to the window server.
+"""
+
+import collections
+import ctypes
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import chart  # noqa: E402
+import core_chart  # noqa: E402
+import cards  # noqa: E402
+import cores  # noqa: E402
+import pill  # noqa: E402
+import pressure_history as history  # noqa: E402
+
+TICK_S = 1               # the main loop's timer; how late it fires is one of the two delay measurements
+SAMPLE_S = 5             # readings, history rows and dropdown refreshes
+PROBE_S = 5              # how often the probe program is started
+PROBE_COMMAND = ["/usr/bin/true"]
+DELAY_WINDOW_S = 15      # the menu bar shows the worst delay of this many seconds
+DELAY_ORANGE_S = 1       # from here the delay is written next to the load
+DELAY_RED_S = 5          # T3 shows its own "froze" notice from 5 s
+SWAP_WINDOW_S = 60       # swap activity is averaged over the last minute
+
+GRAPH_WINDOW_S = 600     # span of the dropdown graphs
+GRAPH_CHARS = 30         # one character per 20 s
+TOP_PROCESSES = 3
+GPU_REFRESH_S = 10
+TOP_REFRESH_S = 30
+REPORT_REFRESH_S = 5     # history.summary() decides by itself when to recompute
+APPEARANCE_REFRESH_S = 60
+PERSIST_S = 60
+LOAD_GREEN_MAX = 150     # set from experience on this Mac: 520 still usable, 860 unusable
+LOAD_ORANGE_MAX = 400
+CHARGER_MIN_W = 0.5      # below this the charger is unplugged or gives nothing: no watts in the menu bar
+FAN_YELLOW, FAN_ORANGE, FAN_RED = 0.4, 0.6, 0.8   # the fastest fan's share of its highest speed
+FAN_OFF_RPM = 100        # slower than this a fan counts as stopped
+# Apple publishes no temperature at which its chips slow themselves; reviewers saw Apple silicon do it
+# between 100 and 110 °C. On this M5 Pro long full-load compiles held the hottest reading at 96 to 102 °C
+# with the fans at 68% and macOS at "fair" (2026-12-06), and nine days of history never reached
+# "serious", so the top of that range is the reference.
+THROTTLE_C = 110
+TEMP_ORANGE, TEMP_RED = 85, 95   # percent of THROTTLE_C
+PASS_THROUGH_W = 1.0     # less than this into or out of the battery while plugged in: the Mac runs on the charger alone
+
+# SwiftBar keeps every byte a streamable plugin has written until the plugin restarts. Ask it to
+# restart this one once that is worth freeing, preferably while the Mac is calm.
+RESTART_AFTER_BYTES = 40e6
+RESTART_FORCED_BYTES = 150e6
+RESTART_CALM_LOAD = 50
+RESTART_RETRY_S = 300
+PLUGIN_NAME = "pressure"
+EXIT_NO_READER = 75      # SwiftBar is gone: the supervisor script must not start the monitor again
+
+STATE_DIR = os.path.expanduser("~/Library/Caches/swiftbar-pressure")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+CHART_PAGE = os.path.join(history.DATA_DIR, "chart.html")   # the timeline with a pointer readout
+CHART_PAGE_SIZE = (640, 344)   # pt: wide enough for one bar per 5 minutes over 48 hours
+
+GREEN, YELLOW, ORANGE, RED = "#30d158", "#ffd60a", "#ff9f0a", "#ff453a"
+SEVERITY = [GREEN, YELLOW, ORANGE, RED]
+BLOCKS = "▁▂▃▄▅▆▇█"
+BAR_EIGHTHS = " ▏▎▍▌▋▊▉█"
+CONDITION_BAR_CHARS = 14
+CONDITION_MIN_HOURS = 0.25
+TEXT = "color=#1d1d1f,#f2f2f7"     # set explicitly: lines without an action render greyed out
+MUTED = "color=#6e6e73,#98989d"
+ACTIVITY_MONITOR = "bash=/usr/bin/open param1=-b param2=com.apple.ActivityMonitor terminal=false"
+STREAM_SEPARATOR = b"~~~\n"        # SwiftBar shows what came before it (trailing-separator mode)
+MENU_WINDOW_LAYER = 101            # kCGPopUpMenuWindowLevel
+MENU_WINDOWS_FRESH_S = 3
+CARDS_CLOSED_S = 15      # the cards are redrawn every SAMPLE_S while the dropdown is open, this often while it is closed
+
+MEMORY_LEVELS = {1: ("normal", GREEN), 2: ("warning", YELLOW), 4: ("critical", RED)}
+HEAT_STATES = {0: ("nominal", GREEN, ""), 1: ("fair", GREEN, ""),
+               2: ("serious", ORANGE, " · CPU may be slowed"), 3: ("critical", RED, " · CPU slowed")}
+
+
+# ---------- collectors ----------
+
+_LIBSYSTEM = None
+
+
+def libsystem():
+    global _LIBSYSTEM
+    if _LIBSYSTEM is None:
+        _LIBSYSTEM = ctypes.CDLL("/usr/lib/libSystem.dylib")
+        _LIBSYSTEM.mach_host_self.restype = ctypes.c_uint
+    return _LIBSYSTEM
+
+
+def sysctl(name, value):
+    """Fill the ctypes `value` from sysctl `name`."""
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if libsystem().sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+        raise OSError(name)
+    return value
+
+
+def run(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def awake_seconds():
+    """Seconds this Mac has been awake since boot. Unlike the wall clock it stops during sleep,
+    so time asleep never counts as delay."""
+    return time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+def boot_id():
+    try:
+        return sysctl("kern.bootsessionuuid", ctypes.create_string_buffer(64)).value.decode()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def cpu_ticks():
+    """Cumulative [busy, idle] ticks across all cores (host_statistics HOST_CPU_LOAD_INFO)."""
+    try:
+        lib = libsystem()
+        info = (ctypes.c_uint * 4)()  # user, system, idle, nice
+        count = ctypes.c_uint(4)
+        if lib.host_statistics(lib.mach_host_self(), 3, info, ctypes.byref(count)) != 0:
+            return None
+        user, system, idle, nice = info
+        return [user + system + nice, idle]
+    except (OSError, AttributeError):
+        return None
+
+
+def cpu_busy_percent(previous, current):
+    if not previous or not current:
+        return None
+    busy = current[0] - previous[0]
+    idle = current[1] - previous[1]
+    if busy < 0 or idle < 0 or busy + idle == 0:  # counter wrap or no time passed
+        return None
+    return round(100 * busy / (busy + idle))
+
+
+class _SwapUsage(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_uint64), ("avail", ctypes.c_uint64), ("used", ctypes.c_uint64),
+                ("pagesize", ctypes.c_uint32), ("encrypted", ctypes.c_bool)]
+
+
+def memory_stats():
+    """RAM pressure as macOS reports it: percent (100 - free %, as `memory_pressure` prints),
+    kernel level (1 normal, 2 warning, 4 critical, the colour Activity Monitor uses), RAM and swap bytes."""
+    try:
+        free_pct = sysctl("kern.memorystatus_level", ctypes.c_int()).value
+        level = sysctl("kern.memorystatus_vm_pressure_level", ctypes.c_int()).value
+        ram = sysctl("hw.memsize", ctypes.c_uint64()).value
+        swap = sysctl("vm.swapusage", _SwapUsage())
+    except OSError:
+        return None
+    return {"pressure": 100 - free_pct, "level": level, "ram": ram, "swap_used": swap.used}
+
+
+class _VMStatistics64(ctypes.Structure):
+    """struct vm_statistics64 from <mach/vm_statistics.h>; the padding leaves room for fields added later."""
+    _fields_ = [("free_count", ctypes.c_uint32), ("active_count", ctypes.c_uint32),
+                ("inactive_count", ctypes.c_uint32), ("wire_count", ctypes.c_uint32),
+                ("zero_fill_count", ctypes.c_uint64), ("reactivations", ctypes.c_uint64),
+                ("pageins", ctypes.c_uint64), ("pageouts", ctypes.c_uint64), ("faults", ctypes.c_uint64),
+                ("cow_faults", ctypes.c_uint64), ("lookups", ctypes.c_uint64), ("hits", ctypes.c_uint64),
+                ("purges", ctypes.c_uint64), ("purgeable_count", ctypes.c_uint32),
+                ("speculative_count", ctypes.c_uint32), ("decompressions", ctypes.c_uint64),
+                ("compressions", ctypes.c_uint64), ("swapins", ctypes.c_uint64), ("swapouts", ctypes.c_uint64),
+                ("_padding", ctypes.c_uint64 * 12)]
+
+
+def swap_bytes():
+    """Bytes swapped in plus out since boot (HOST_VM_INFO64, the counters `vm_stat` prints)."""
+    try:
+        lib = libsystem()
+        stats = _VMStatistics64()
+        count = ctypes.c_uint(ctypes.sizeof(stats) // 4)
+        if lib.host_statistics64(lib.mach_host_self(), 4, ctypes.byref(stats), ctypes.byref(count)) != 0:
+            return None
+        return (stats.swapins + stats.swapouts) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def thermal_state():
+    """macOS thermal state: 0 nominal, 1 fair, 2 serious, 3 critical (NSProcessInfo.thermalState)."""
+    try:
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.restype = ctypes.c_void_p
+        send = objc.objc_msgSend
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        send.restype = ctypes.c_void_p
+        info = send(objc.objc_getClass(b"NSProcessInfo"), objc.sel_registerName(b"processInfo"))
+        if not info:
+            return None
+        send.restype = ctypes.c_long
+        state = send(info, objc.sel_registerName(b"thermalState"))
+    except (OSError, AttributeError):
+        return None
+    return state if state in HEAT_STATES else None
+
+
+def gpu_stats():
+    """(busy %, core count) from the GPU driver's performance statistics."""
+    out = run(["/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOAccelerator"])
+    busy = re.search(r'"Device Utilization %"\s*=\s*(\d+)', out)
+    cores = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out)
+    return (int(busy.group(1)) if busy else None, int(cores.group(1)) if cores else None)
+
+
+def top_processes():
+    """Processes grouped by name, CPU % summed (100% = one core)."""
+    totals, counts = collections.defaultdict(float), collections.defaultdict(int)
+    for line in run(["/bin/ps", "-A", "-o", "%cpu=,comm="]).splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pct = float(parts[0].replace(",", "."))
+        except ValueError:
+            continue
+        name = os.path.basename(parts[1])
+        totals[name] += pct
+        counts[name] += 1
+    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:TOP_PROCESSES]
+    return [(name, pct, counts[name]) for name, pct in ranked if pct >= 1]
+
+
+def dark_appearance():
+    """Whether macOS is in dark mode. The key is absent in light mode, so `defaults` prints nothing."""
+    return run(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"]).strip() == "Dark"
+
+
+class MenuWindows:
+    """Counts the menu windows SwiftBar has on screen: 1 for a dropdown, 2 or more with a submenu open.
+    The first call connects to the window server, which takes 0.1 to 0.4 s; later calls about 1 ms."""
+
+    def __init__(self):
+        cf = self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg = self.cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        self.utf8 = 0x08000100
+        self.layer_key = cf.CFStringCreateWithCString(None, b"kCGWindowLayer", self.utf8)
+        self.owner_key = cf.CFStringCreateWithCString(None, b"kCGWindowOwnerName", self.utf8)
+
+    def count(self):
+        cf = self.cf
+        windows = self.cg.CGWindowListCopyWindowInfo(1, 0)  # on-screen windows only
+        if not windows:
+            return 0
+        found = 0
+        try:
+            owner = ctypes.create_string_buffer(64)
+            layer = ctypes.c_int32()
+            for i in range(cf.CFArrayGetCount(windows)):
+                window = cf.CFArrayGetValueAtIndex(windows, i)
+                number = cf.CFDictionaryGetValue(window, self.layer_key)
+                name = cf.CFDictionaryGetValue(window, self.owner_key)
+                if (number and name and cf.CFNumberGetValue(number, 3, ctypes.byref(layer))  # 3 = 32-bit integer
+                        and layer.value == MENU_WINDOW_LAYER
+                        and cf.CFStringGetCString(name, owner, len(owner), self.utf8) and owner.value == b"SwiftBar"):
+                    found += 1
+        finally:
+            cf.CFRelease(windows)
+        return found
+
+
+class _SMCKeyInfo(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("type", ctypes.c_uint32), ("attributes", ctypes.c_uint8)]
+
+
+class _SMCKeyData(ctypes.Structure):
+    """SMCKeyData_t, the SMC's request and reply (80 bytes). The unnamed fields keep the others at their C offsets."""
+    _fields_ = [("key", ctypes.c_uint32), ("_version", ctypes.c_uint8 * 6), ("_power_limits", ctypes.c_uint32 * 4),
+                ("info", _SMCKeyInfo), ("result", ctypes.c_uint8), ("status", ctypes.c_uint8),
+                ("command", ctypes.c_uint8), ("data32", ctypes.c_uint32), ("bytes", ctypes.c_uint8 * 32)]
+
+
+class Power:
+    """The charger and the battery, read in-process in well under a millisecond.
+
+    The watts come from the SMC, which updates them every second. The battery's registry entry (what
+    `ioreg` shows) refreshes its own watt figures only about once a minute, so it gives the state:
+    plugged in, charging, percent, the charger's rating, and the battery's current for the dropdown.
+    """
+
+    SMC_METHOD = 2           # the SMC user client's one struct method
+    SMC_READ_BYTES = 5
+    SMC_READ_KEY_INFO = 9
+    SMC_FLOAT = int.from_bytes(b"flt ", "big")
+    SMC_UINT8 = int.from_bytes(b"ui8 ", "big")
+    WATTS_IN_KEY = "PDTR"    # power delivered by the charger, in watts
+    CHIP_TEMP_KEYS = ("TCMb", "TCMz", "TVDM", "TPDX")   # °C: the chip's hottest readings, M5 Pro and M3 (see chip_temp)
+    FAN_COUNT_KEY = "FNum"   # then F<n>Ac, the fan's speed now, and F<n>Mx, its highest, in rpm
+    CF_SINT64 = 4
+    UTF8 = 0x08000100
+
+    def __init__(self):
+        iokit = self.iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceGetMatchingService.restype = ctypes.c_uint
+        iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        iokit.IOServiceOpen.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+        iokit.IOConnectCallStructMethod.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t,
+                                                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
+        iokit.IORegistryEntryCreateCFProperty.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        for name in ("CFGetTypeID", "CFBooleanGetTypeID", "CFNumberGetTypeID", "CFDictionaryGetTypeID"):
+            getattr(cf, name).restype = ctypes.c_ulong
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        self.kinds = {cf.CFBooleanGetTypeID(): "bool", cf.CFNumberGetTypeID(): "number", cf.CFDictionaryGetTypeID(): "dict"}
+        self.names = {}
+
+        smc = iokit.IOServiceGetMatchingService(0, iokit.IOServiceMatching(b"AppleSMC"))
+        connection = ctypes.c_uint()
+        task = ctypes.c_uint.in_dll(libsystem(), "mach_task_self_").value
+        if not smc or iokit.IOServiceOpen(smc, task, 0, ctypes.byref(connection)) != 0:
+            raise OSError("cannot open the SMC")
+        self.smc = connection.value
+        self.smc_usable = {}
+        self.battery_entry = iokit.IOServiceGetMatchingService(0, iokit.IOServiceMatching(b"AppleSmartBattery"))
+        self.fan_count = self.smc_uint8(self.FAN_COUNT_KEY) or 0   # the M3 Air's SMC has no fan keys at all
+
+    def watts_in(self):
+        """Watts the charger delivers right now (0 unplugged), or None if this Mac's SMC has no such reading."""
+        return self.smc_float(self.WATTS_IN_KEY)
+
+    def chip_temp(self):
+        """°C at the hottest of the chip readings in CHIP_TEMP_KEYS, or None if this Mac has none of them.
+
+        None of the keys is documented, and each chip has only some of them. Under full load on the M5 Pro,
+        TCMb and TVDM read up to 5 °C above TPDX, the hottest die sensor (it matches macOS's "PMU tdie"
+        sensors), and each led at times. The M3 Air has no TVDM, and its TCMz matches its hottest CPU core
+        sensor, 5 °C above TCMb and 19 °C above TPDX (2026-12-06). The hottest key read is used: the share
+        errs early.
+        """
+        readings = [self.smc_float(key) for key in self.CHIP_TEMP_KEYS]
+        # the SMC also holds placeholder values far outside this range
+        return max((celsius for celsius in readings if celsius is not None and 0 < celsius < 150), default=None)
+
+    def battery(self):
+        """The battery's state, or None on a Mac without one. battery_w: watts into the battery,
+        negative while it powers the Mac; from figures the battery refreshes about once a minute."""
+        if not self.battery_entry:
+            return None
+        amps, volts = self.registry("Amperage"), self.registry("Voltage")
+        return {"plugged": bool(self.registry("ExternalConnected")), "charging": bool(self.registry("IsCharging")),
+                "full": bool(self.registry("FullyCharged")), "percent": self.registry("CurrentCapacity"),
+                "rating": self.registry("AdapterDetails", "Watts"),
+                "battery_w": amps * volts / 1e6 if amps is not None and volts else None}
+
+    def fans(self):
+        """[(rpm, max rpm)] per fan, [] on a Mac without fans (the M3 Air), None if a fan's reading fails."""
+        readings = [(self.smc_float("F%dAc" % fan), self.smc_float("F%dMx" % fan)) for fan in range(self.fan_count)]
+        return None if any(rpm is None or not top for rpm, top in readings) else readings
+
+    def smc_uint8(self, key):
+        info = self.smc_call(key, self.SMC_READ_KEY_INFO)
+        if info is None or info.info.type != self.SMC_UINT8 or info.info.size != 1:
+            return None
+        reply = self.smc_call(key, self.SMC_READ_BYTES, size=1)
+        return None if reply is None else reply.bytes[0]
+
+    def smc_float(self, key):
+        usable = self.smc_usable.get(key)
+        if usable is None:
+            info = self.smc_call(key, self.SMC_READ_KEY_INFO)
+            usable = self.smc_usable[key] = info is not None and info.info.type == self.SMC_FLOAT and info.info.size == 4
+        if not usable:
+            return None
+        reply = self.smc_call(key, self.SMC_READ_BYTES, size=4)
+        if reply is None:
+            return None
+        value = ctypes.c_float.from_buffer_copy(bytes(reply.bytes[:4])).value
+        return value if value == value else None   # NaN
+
+    def smc_call(self, key, command, size=0):
+        request, reply = _SMCKeyData(key=int.from_bytes(key.encode(), "big"), command=command), _SMCKeyData()
+        request.info.size = size
+        reply_size = ctypes.c_size_t(ctypes.sizeof(reply))
+        if self.iokit.IOConnectCallStructMethod(self.smc, self.SMC_METHOD, ctypes.byref(request), ctypes.sizeof(request),
+                                                ctypes.byref(reply), ctypes.byref(reply_size)) != 0 or reply.result != 0:
+            return None
+        return reply
+
+    def name(self, text):
+        if text not in self.names:
+            self.names[text] = self.cf.CFStringCreateWithCString(None, text.encode(), self.UTF8)
+        return self.names[text]
+
+    def registry(self, key, inner=None):
+        """A boolean or integer from the battery's registry entry, `inner` naming one inside a dictionary."""
+        cf = self.cf
+        ref = self.iokit.IORegistryEntryCreateCFProperty(self.battery_entry, self.name(key), None, 0)
+        if not ref:
+            return None
+        try:
+            value = ref
+            if inner is not None:
+                if self.kinds.get(cf.CFGetTypeID(ref)) != "dict":
+                    return None
+                value = cf.CFDictionaryGetValue(ref, self.name(inner))
+                if not value:
+                    return None
+            kind = self.kinds.get(cf.CFGetTypeID(value))
+            if kind == "bool":
+                return cf.CFBooleanGetValue(value)
+            if kind == "number":
+                number = ctypes.c_int64()
+                return number.value if cf.CFNumberGetValue(value, self.CF_SINT64, ctypes.byref(number)) else None
+            return None
+        finally:
+            cf.CFRelease(ref)
+
+
+# ---------- derived metrics ----------
+
+def worst_delay(lateness, probes, probe_started, now_up, since_up):
+    """The largest delay seen after `since_up`: a late timer, a slow probe, or a probe still running."""
+    values = [seconds for up, seconds in lateness if up > since_up]
+    values += [seconds for up, seconds in probes if up > since_up]
+    if probe_started is not None:
+        values.append(now_up - probe_started)
+    return max(values, default=0.0)
+
+
+def swap_rate(samples, window_s):
+    """MB per second swapped in or out, from the oldest sample within `window_s` awake seconds to the newest."""
+    newest = samples[-1]
+    if newest.get("up") is None or newest.get("sw") is None:
+        return None
+    for sample in samples[:-1]:
+        if sample.get("up") is None or sample.get("sw") is None:
+            continue
+        elapsed = newest["up"] - sample["up"]
+        if 0 < elapsed <= window_s:
+            moved = newest["sw"] - sample["sw"]
+            return moved / elapsed / 1e6 if moved >= 0 else None
+    return None
+
+
+# ---------- formatting ----------
+
+def load_color(load):
+    return GREEN if load <= LOAD_GREEN_MAX else ORANGE if load <= LOAD_ORANGE_MAX else RED
+
+
+def delay_color(delay):
+    return GREEN if delay < DELAY_ORANGE_S else ORANGE if delay < DELAY_RED_S else RED
+
+
+def gpu_color(busy):
+    return GREEN if busy < 70 else ORANGE if busy < 90 else RED
+
+
+def fan_color(share):
+    """By the fastest fan's share of its highest speed."""
+    return GREEN if share < FAN_YELLOW else YELLOW if share < FAN_ORANGE else ORANGE if share < FAN_RED else RED
+
+
+def temp_line(celsius, heat):
+    """The CPU card's second line: the chip's temperature and its share of THROTTLE_C. The worse of
+    that share and macOS's heat state sets the colour. None without a temperature."""
+    if celsius is None:
+        return None
+    percent = round(celsius / THROTTLE_C * 100)   # the colour follows the figure shown
+    colours = [GREEN if percent < TEMP_ORANGE else ORANGE if percent < TEMP_RED else RED]
+    if heat in HEAT_STATES:
+        colours.append(HEAT_STATES[heat][1])
+    return "Temperature %d °C · %d%% of the %d °C throttle point | color=%s size=12" % (
+        round(celsius), percent, THROTTLE_C, max(colours, key=SEVERITY.index))
+
+
+def fan_line(fans, heat):
+    """The dropdown's first line on a Mac with fans: each fan's speed, the fastest one's share of its
+    highest speed, and the heat state. The worse of the two sets the colour. None on a Mac without fans."""
+    if not fans:
+        return None
+    percent = round(max(rpm / top for rpm, top in fans) * 100)   # the colour follows the figure shown
+    if all(rpm < FAN_OFF_RPM for rpm, _ in fans):
+        text = "Fans off"
+    else:
+        text = "Fans %s rpm · %d%% of max speed" % (" · ".join("{:,}".format(round(rpm)) for rpm, _ in fans), percent)
+    colours = [fan_color(percent / 100)]
+    if heat in HEAT_STATES:
+        name, colour, effect = HEAT_STATES[heat]
+        text += " · heat %s%s" % (name, effect)
+        colours.append(colour)
+    return "%s | color=%s size=13" % (text, max(colours, key=SEVERITY.index))
+
+
+def fmt_watts(watts):
+    return "%.1f W" % watts if watts < 9.95 else "%d W" % round(watts)
+
+
+def watts_points(samples, now):
+    """(x from 0 at the graph window's start to 1 at `now`, CPU watts, GPU watts) per reading in the window.
+    A reading's time is rounded to 0.1 s, so the newest can be stamped just after `now`: it goes at the right edge."""
+    return [(min(1.0, 1 - (now - s["t"]) / GRAPH_WINDOW_S), s.get("cw"), s.get("gw"))
+            for s in samples if now - s["t"] <= GRAPH_WINDOW_S]
+
+
+def drawing_line(name, size, extra=""):
+    """A line that a card draws as the drawing `name` (see cards.py), `size` = (width, height) in pt."""
+    return "| image=%s width=%d height=%d%s" % ((name,) + tuple(size) + (extra,))
+
+
+def core_lines(columns_size, busy, cpu_w, watts_size):
+    """Under the CPU load line: the CPU core columns, how many CPU cores are busy with
+    Apple's CPU watts, and the watts plot when there are watts. Nothing before the first reading."""
+    if not columns_size or busy is None:
+        return []
+    text = "%d of %d cores busy (over half the time)" % (cores.busy_count(busy), len(busy))
+    if cpu_w is not None:
+        text += " · CPU %s" % fmt_watts(cpu_w)
+    return [drawing_line("@cores", columns_size), "%s | size=12 %s" % (text, TEXT)] + (
+        [drawing_line("@watts", watts_size)] if watts_size else [])
+
+
+def fmt_load(value):
+    return "%.1f" % value if value < 10 else "%d" % round(value)
+
+
+def fmt_delay(seconds):
+    """The delay for the menu bar, rounded down: every second up to 10 s, then every 5 s, then minutes.
+    The coarser steps keep a long freeze from sending SwiftBar a new menu every second."""
+    if seconds < 10:
+        return "%ds" % seconds
+    if seconds < 60:
+        return "%ds" % (seconds // 5 * 5)
+    return "%dm" % (seconds // 60)
+
+
+def fmt_seconds(seconds):
+    return "%.1f s" % seconds if seconds < 9.95 else "%d s" % round(seconds)
+
+
+def fmt_rate(mb_per_s):
+    return "%.1f MB/s" % mb_per_s if mb_per_s < 10 else "%d MB/s" % round(mb_per_s)
+
+
+def clean(text):
+    return text.replace("|", "¦")  # "|" separates title from parameters in SwiftBar
+
+
+def pill_text(load, delay, charger_w=None):
+    """The menu bar text: the load, the delay once it reaches DELAY_ORANGE_S, and the charger's watts while plugged in."""
+    parts = [fmt_load(load)]
+    if delay >= DELAY_ORANGE_S:
+        parts.append(fmt_delay(delay))
+    if charger_w is not None:
+        parts.append("%dW" % round(charger_w))
+    return " · ".join(parts)
+
+
+def header_line(load, delay, charger_w=None):
+    """The menu bar item: a pill filled with the delay colour, or coloured-dot text if it can't be drawn."""
+    text, colour = pill_text(load, delay, charger_w), delay_color(delay)
+    try:
+        image = pill.render(text, colour)
+    except Exception:  # noqa: BLE001 - the number must show even if the pill cannot be drawn
+        image = None
+    if image:
+        return "| image=%s dropdown=false" % image
+    return ":circle.fill: %s | sfcolor=%s dropdown=false" % (text, colour)
+
+
+def sparkline(samples, key, now, top):
+    """Max per time bucket over GRAPH_WINDOW_S, full block = top. Blank = no data (asleep, not yet sampled)."""
+    width = GRAPH_WINDOW_S / GRAPH_CHARS
+    buckets = [None] * GRAPH_CHARS
+    for s in samples:
+        v = s.get(key)
+        age = now - s["t"]
+        if v is None or not 0 <= age < GRAPH_WINDOW_S:
+            continue
+        i = GRAPH_CHARS - 1 - int(age // width)
+        buckets[i] = v if buckets[i] is None else max(buckets[i], v)
+    return "".join(" " if b is None else BLOCKS[min(7, round(b / top * 7))] for b in buckets)
+
+
+def bar(fraction, width):
+    """A horizontal bar `width` characters wide filled to `fraction`, in eighths of a character.
+    Anything above zero shows at least a sliver."""
+    eighths = min(width * 8, max(1 if fraction > 0 else 0, round(fraction * width * 8)))
+    full, rest = divmod(eighths, 8)
+    return ("█" * full + (BAR_EIGHTHS[rest] if rest else "")).ljust(width)
+
+
+def delay_lines(samples, now, delay, timer, probe):
+    """Dropdown section for the delay: the figure behind the menu bar colour, and its last 10 minutes."""
+    status = "on time" if delay < DELAY_ORANGE_S else "running late" if delay < DELAY_RED_S else "running very late"
+    colour = delay_color(delay)
+    peak = max([s["delay"] for s in samples if s.get("delay") is not None], default=0.0)
+    top = max(DELAY_RED_S, peak)
+    lines = ["Delay %s · %s | color=%s size=13" % (fmt_seconds(delay), status, colour),
+             "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "delay", now, top), colour)]
+    if max(peak, delay) >= DELAY_ORANGE_S:                    # the breakdown only once a delay was worth a look
+        lines.append("Last 10 min · full bar = %s · worst %s · program start %s · timer %s late | size=11 %s" % (
+            fmt_seconds(top), fmt_seconds(peak), fmt_seconds(probe), fmt_seconds(timer), MUTED))
+    return lines
+
+
+def power_lines(samples, now, watts, battery):
+    """Dropdown section for the charger: the watts in the menu bar, their last 10 minutes and the battery."""
+    if watts is None and battery is None:
+        return ["Charger unavailable | %s" % MUTED]
+    battery = battery or {}
+    flow = battery.get("battery_w")
+    if watts is None or watts < CHARGER_MIN_W:
+        parts = ["On battery"]
+        if battery.get("percent") is not None:
+            parts.append("%d%%" % battery["percent"])
+        if flow is not None and flow < 0:
+            parts.append("Mac uses %s" % fmt_watts(-flow))
+        return ["%s | %s size=13" % (" · ".join(parts), TEXT)]
+
+    percent = "" if battery.get("percent") is None else " · battery %d%%" % battery["percent"]
+    status, colour = charger_state(watts, flow)
+    readings = [s["w"] for s in samples if s.get("w") is not None]
+    peak = max(readings, default=watts)
+    rating = battery.get("rating")
+    top = max(rating or 0, peak) or 1
+    mac_text = "" if flow is None else " · Mac uses %s" % fmt_watts(max(0.0, watts - flow))
+    return [
+        "Charger %d W%s%s | color=%s size=13" % (round(watts), "" if status is None else " · " + status, percent, colour),
+        "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "w", now, top), colour),
+        "Last 10 min · full bar = %s · peak %d W%s | size=11 %s" % (
+            "%d W charger" % rating if rating and top == rating else "%d W (peak)" % round(peak),
+            round(peak), mac_text, MUTED),
+    ]
+
+
+def charger_state(watts, flow):
+    """(state words, colour) while plugged in, from the battery's own watts (`flow`, positive into it).
+
+    The battery's figure refreshes about once a minute but is steady. The SMC's charger and whole-Mac
+    watts move every second, yet their difference swung between -7 and +9 W in 5 s windows while the
+    battery took a steady 5.7 W (2026-12-06), so they cannot tell these states apart.
+    """
+    if flow is None:
+        return None, GREEN
+    if flow <= -PASS_THROUGH_W:                       # the Mac takes the charger's watts and the battery's
+        from_charger = min(95, max(5, 5 * round(20 * watts / (watts - flow))))
+        return "%d%% from charger, %d%% from battery" % (from_charger, 100 - from_charger), ORANGE
+    if flow >= PASS_THROUGH_W:
+        return "charging the battery at %s" % fmt_watts(flow), GREEN
+    return "pass-through", GREEN                      # battery full, held, or topping up by a trickle
+
+
+def timeline_lines(report):
+    """The last 48 hours as a chart (load by band, delay, each T3 freeze), then a submenu of when T3 freezes.
+
+    The chart sits in the dropdown itself, not in a submenu, so that it is visible at once.
+    """
+    if report is None:
+        return ["Last 48 hours · loading… | size=13 %s" % MUTED]
+    if "error" in report:
+        return ["History unavailable: %s | size=11 %s" % (clean(report["error"]), MUTED)]
+
+    timeline = report["timeline"]
+    freezes = [seconds for _, seconds in timeline["freezes"]]
+    if freezes:
+        caption = "Last 48 hours · T3 froze %d time%s · %d for %d s or more · longest %d s" % (
+            len(freezes), "" if len(freezes) == 1 else "s",
+            sum(1 for seconds in freezes if seconds >= chart.NOTICE_S), chart.NOTICE_S, round(max(freezes)))
+    else:
+        caption = "Last 48 hours · T3 did not freeze"
+    lines = [
+        "%s | size=13 %s" % (caption, TEXT),
+        # A menu cannot react to where the pointer is on an image, so a click on the chart's card (the chart
+        # carries an "Open larger" label) opens the readout in a web view.
+        drawing_line("@chart", (chart.WIDTH, chart.HEIGHT), " href=file://%s webview=true webvieww=%d webviewh=%d" % (
+            (CHART_PAGE.replace(" ", "%20"),) + CHART_PAGE_SIZE)),
+        "Bars: highest load per %d min · line above them: delay of %d s or more · ▼ T3 froze %d s or more | size=11 %s" % (
+            timeline["bucket_s"] // 60, DELAY_ORANGE_S, chart.NOTICE_S, MUTED),
+    ]
+
+    lines.append("When T3 freezes · last 7 days | %s" % TEXT)
+    conditions = report["conditions"]
+    lines += ["--" + line for line in (condition_lines(conditions) if conditions else ["Collecting data… | size=12 %s" % TEXT])]
+    lines.append("--Open data folder | href=file://%s/" % history.DATA_DIR.replace(" ", "%20"))
+    return lines
+
+
+def condition_lines(conditions):
+    """How often T3 froze while each slow-down condition held, worst first, against the calm rate.
+
+    A row needs CONDITION_MIN_HOURS of data before it gets a rate: a single freeze in a few minutes
+    would otherwise top the table.
+    """
+    rows = [dict(row, rate=row["freezes"] / row["hours"] if row["hours"] >= CONDITION_MIN_HOURS else None)
+            for row in conditions["rows"]]
+    calm_row = next((row for row in rows if row["name"] == history.NO_CONDITION), None)
+    calm = calm_row["rate"] if calm_row else None
+    rated = sorted((row for row in rows if row["rate"] is not None and row is not calm_row),
+                   key=lambda row: row["rate"], reverse=True)
+    unrated = sorted((row for row in rows if row["rate"] is None), key=lambda row: row["hours"], reverse=True)
+    top = max([row["rate"] for row in rated] + [calm or 0]) or 1
+
+    def times_calm(rate):
+        if not calm:
+            return None
+        ratio = rate / calm
+        return "%.1f×" % ratio if ratio < 9.95 else "%d×" % round(ratio)
+
+    def colour(row):
+        if row is calm_row:
+            return GREEN
+        ratio = row["rate"] / calm if calm else None
+        if ratio is not None:
+            return RED if ratio >= 10 else ORANGE if ratio >= 3 else GREEN
+        return RED if row["rate"] >= 10 else ORANGE if row["rate"] >= 2 else GREEN
+
+    table = "font=Menlo size=12 trim=false"   # one font and size for the header and every row, so columns line up
+    lines = []
+    if rated and rated[0]["rate"] > 0:
+        worst = rated[0]
+        lines.append("Most freezes: %s · %s an hour%s | size=13 %s" % (
+            worst["name"], fmt_load(worst["rate"]),
+            " · %s the calm rate" % times_calm(worst["rate"]) if calm else "", TEXT))
+    lines.append("%-21s%-20s%7s%8s | %s %s" % ("While…", "T3 freezes per hour", "× calm", "Hours", table, MUTED))
+    for row in rated + ([calm_row] if calm_row and calm_row["rate"] is not None else []):
+        lines.append("%-21s%s %5.1f%7s%8.1f | %s color=%s" % (
+            row["name"], bar(row["rate"] / top, CONDITION_BAR_CHARS), row["rate"],
+            "–" if row is calm_row else times_calm(row["rate"]) or "", row["hours"], table, colour(row)))
+    for row in unrated:
+        reason = "too little data (%d min)" % round(row["hours"] * 60) if row["hours"] * 60 >= 0.5 else "has not happened"
+        lines.append("%-21s%-35s | %s %s" % (row["name"], reason, table, MUTED))
+    lines.append("× calm: how many times more often than with none of these · Hours: time spent in it | size=11 %s" % MUTED)
+    lines.append("Since %s · %.0f h recorded · a moment can count in several rows | size=11 %s" % (
+        time.strftime("%a %d %b %H:%M", time.localtime(conditions["since"])), conditions["hours"], MUTED))
+    lines.append("A freeze = T3's server blocked for 2 s or more | size=11 %s" % MUTED)
+    return lines
+
+
+# ---------- the monitor ----------
+
+class Monitor:
+    """State shared between the main loop and the helper threads. Each field has one writer; the main
+    loop only reads the helpers' fields, so a helper that is stuck costs freshness, never the menu bar."""
+
+    def __init__(self, write=None, probe_command=None, power=None):
+        self.write = write or (lambda data: os.write(1, data))
+        self.probe_command = probe_command or PROBE_COMMAND
+        self.cores = os.cpu_count() or 1
+        self.parent = os.getppid()
+        if power is None:
+            try:
+                power = Power()
+            except (OSError, AttributeError, ValueError):
+                power = False                              # no charger readings on this Mac
+        self.power = power
+        self.core_groups = cores.layout(cores.read_levels(), self.cores)   # core types, fastest first
+        self.core_types = [group["name"] for group in self.core_groups]
+        try:
+            self.energy = cores.Energy()
+        except (OSError, AttributeError):
+            self.energy = None                             # no IOReport: no GPU watts
+
+        # main loop
+        self.samples = []                                  # one reading per SAMPLE_S, GRAPH_WINDOW_S deep
+        self.lateness = collections.deque(maxlen=64)       # (awake seconds, how late a tick fired)
+        self.ticks = None
+        self.busy = None
+        self.memory = None
+        self.heat = None
+        self.temp = None                                   # °C at the chip's hottest point; None where the SMC lacks it
+        self.battery = None
+        self.watt_readings = []                            # charger watts once a tick, averaged by sample()
+        self.fans = None                                   # [(rpm, max rpm)]; [] without fans; None unknown
+        self.header = None                                 # (text, colour) of the menu bar item
+        self.header_text = None                            # its SwiftBar line
+        self.body_card_version = 0                         # card_version that body was made from
+        self.body = None                                   # the dropdown for the latest reading
+        self.shown_body = None                             # the dropdown SwiftBar has now
+        self.sent = None
+        self.bytes_out = 0
+
+        # helper threads
+        self.probes = collections.deque(maxlen=64)         # (awake seconds at the end, how long the start took)
+        self.probe_started = None
+        self.gpu = (None, None)
+        self.gpu_w = None                                  # GPU watts between the last two energy readings
+        self.cpu_power = None                              # cores.CpuPower, started by run()
+        self.energy_reading = None                         # (joules by counter, awake seconds) of the last reading
+        self.core_ticks = None
+        self.core_busy = None                              # busy percent per logical CPU
+        self.card_body = None                              # the dropdown drawn as cards, newest first
+        self.card_version = 0                              # counts card_body's redraws
+        self.processes = []
+        self.report = None
+        self.menu_windows = (0, 0.0)                       # (count, awake seconds when counted)
+        self.rows = queue.Queue()                          # history rows waiting to be written
+
+    # ----- main loop -----
+
+    def run(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.restore()
+        self.cpu_power = cores.CpuPower(clock=awake_seconds)
+        self.cpu_power.start()
+        for target in (self.probe_loop, self.writer_loop, self.worker_loop, self.window_loop):
+            threading.Thread(target=target, daemon=True).start()
+        try:
+            self.loop()
+        finally:
+            self.cpu_power.stop()
+
+    def loop(self):
+        due = awake_seconds()
+        while True:
+            now_up = awake_seconds()
+            self.lateness.append((now_up, max(0.0, now_up - due)))
+            try:
+                self.tick(time.time(), now_up)
+            except BrokenPipeError:
+                raise SystemExit(EXIT_NO_READER)
+            if os.getppid() != self.parent:   # the supervisor is gone
+                raise SystemExit(EXIT_NO_READER)
+            due += TICK_S
+            now_up = awake_seconds()
+            if due < now_up:                  # fell behind: start counting again from now
+                due = now_up
+            time.sleep(due - now_up)
+
+    def tick(self, now, now_up):
+        if self.power:
+            watts = self.power.watts_in()
+            if watts is not None:
+                self.watt_readings.append(watts)
+        if not self.samples or now_up - self.samples[-1]["up"] >= SAMPLE_S - 0.05:
+            self.sample(now, now_up)
+        delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, now_up - DELAY_WINDOW_S)
+        load = self.samples[-1]["load"]
+        charger_w = self.charger_w()
+        header = (pill_text(load, delay, charger_w), delay_color(delay))
+        if header != self.header:
+            self.header, self.header_text = header, header_line(load, delay, charger_w)
+            self.body = None                             # the delay section follows the menu bar item
+        if self.card_version != self.body_card_version:
+            self.body = None                             # the worker drew new cards
+        if self.body is None:
+            self.body, self.body_card_version = self.render_body(now, now_up), self.card_version
+        self.emit(now_up)
+
+    def sample(self, now, now_up):
+        """Take a reading, queue its history row and redraw the dropdown."""
+        previous = self.samples[-1] if self.samples else None
+        load = os.getloadavg()[0]
+        memory = memory_stats()
+        heat = thermal_state()
+        ticks = cpu_ticks()
+        self.busy, self.ticks = cpu_busy_percent(self.ticks, ticks), ticks
+        delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, previous["up"] if previous else now_up - SAMPLE_S)
+        watts = sum(self.watt_readings) / len(self.watt_readings) if self.watt_readings else None
+        self.watt_readings = []
+        cpu_w = self.cpu_power.latest() if self.cpu_power else None
+        self.battery = self.power.battery() if self.power else None
+        self.fans = self.power.fans() if self.power else None
+        self.temp = self.power.chip_temp() if self.power else None
+        latest = {"t": round(now, 1), "up": round(now_up, 2), "load": round(load, 2), "delay": round(delay, 2),
+                  "gpu": self.gpu[0], "mem": memory["pressure"] if memory else None, "sw": swap_bytes(),
+                  "w": None if watts is None else round(watts, 1),
+                  "cw": None if cpu_w is None else round(cpu_w, 1), "gw": None if self.gpu_w is None else round(self.gpu_w, 2)}
+        self.samples = [s for s in self.samples if now - s["t"] <= GRAPH_WINDOW_S] + [latest]
+        self.rows.put((now, load, dict(
+            gap=now_up - previous["up"] if previous else None,
+            mem=memory["pressure"] if memory else None, level=memory["level"] if memory else None,
+            swap=swap_rate([previous, latest], float("inf")) if previous else None, heat=heat, delay=delay)))
+        self.memory, self.heat = memory, heat
+        self.body = None                             # redrawn by tick()
+
+    def render_body(self, now, now_up):
+        """The worker's cards when it has drawn them; until then the same sections as plain rows."""
+        if self.card_body:
+            return self.card_body
+        try:
+            return "\n".join(line for line in self.body_lines(now, now_up) if not line.startswith("| image=@")) + "\n"
+        except Exception as error:  # noqa: BLE001 - keep the menu bar number whatever happens below it
+            return "Monitor error: %s | size=11 %s\n" % (clean(repr(error)), MUTED)
+
+    def draw_cards(self, now, now_up, dark):
+        """Draw the dropdown as cards (cards.py) for the main loop to send. Runs in the worker."""
+        drawn = cards.assemble(self.body_lines(now, now_up), self.drawers(now), dark)
+        if drawn is not None:
+            self.card_body = "\n".join(drawn) + "\n"
+            self.card_version += 1
+
+    def drawers(self, now):
+        """{name: (key, draw(view, dark))} for the drawings in the cards; a key changes when the drawing does."""
+        drawers = {}
+        groups = self.core_column_groups()
+        if groups:
+            drawers["@cores"] = ((repr(groups),), lambda view, dark: core_chart.draw_columns(view, groups, dark))
+        gpu_group = self.gpu_column_group()
+        if gpu_group:
+            drawers["@gpu"] = ((repr(gpu_group),), lambda view, dark: core_chart.draw_columns(view, gpu_group, dark, cards.BAR_H))
+        points = watts_points(self.samples, now)
+        if any(watts is not None for point in points for watts in point[1:]):
+            top = core_chart.watts_top(points)
+            drawers["@watts"] = ((tuple(points), top), lambda view, dark: core_chart.draw_watts(view, points, top, dark))
+        report = self.report
+        if report and "error" not in report:
+            timeline = report["timeline"]
+            drawers["@chart"] = ((report["computed_at"],), lambda view, dark: chart.draw(
+                view, timeline, LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S, dark))
+        return drawers
+
+    def core_column_groups(self):
+        """The CPU columns core_chart draws, one group per core type. None before a reading."""
+        busy = self.core_busy
+        if busy is None:
+            return None
+        colors = core_chart.LEVEL_COLORS
+        return [{"label": group["name"], "values": [busy[cpu] for cpu in group["cpus"]],
+                 "color": colors[min(level, len(colors) - 1)], "width": core_chart.CPU_COLUMN_W, "cluster": group["cluster"]}
+                for level, group in enumerate(self.core_groups)]
+
+    def gpu_column_group(self):
+        """The GPU's columns, every core at the one figure macOS reports. None without a reading."""
+        gpu, gpu_cores = self.gpu
+        if gpu is None or not gpu_cores:
+            return None
+        return [{"label": "", "values": [gpu] * gpu_cores, "color": core_chart.GPU_COLOR,
+                 "width": core_chart.GPU_COLUMN_W, "cluster": gpu_cores}]
+
+    def body_lines(self, now, now_up):
+        samples, latest = self.samples, self.samples[-1]
+        load1, load5, load15 = os.getloadavg()
+        load1 = latest["load"]
+        lines = []
+
+        # Fans and heat, on a Mac that has fans: one line at the top
+        fans = fan_line(self.fans, self.heat)
+        if fans:
+            lines += [fans, "---"]
+
+        # Delay: what the menu bar colour shows
+        window = now_up - DELAY_WINDOW_S
+        timer = max([seconds for up, seconds in tuple(self.lateness) if up > window], default=0.0)   # a copy: the worker reads this too
+        probe = worst_delay((), tuple(self.probes), self.probe_started, now_up, window)
+        lines += delay_lines(samples, now, max(timer, probe), timer, probe)
+
+        # CPU load: the menu bar number, then the chip's temperature where the SMC has it
+        lines.append("---")
+        peak = max(s["load"] for s in samples)
+        top = max(self.cores, peak)
+        colour = load_color(load1)
+        lines.append("CPU load %s · %.1f× cores · ≈%d waiting | color=%s size=13" % (
+            fmt_load(load1), load1 / self.cores, max(0, round(load1 - self.cores)), colour))
+        temp = temp_line(self.temp, self.heat)
+        if temp:
+            lines.append(temp)
+        atlas = pill.load_atlas()
+        groups = self.core_column_groups()
+        columns = core_chart.columns_size(groups, atlas["small"]) if groups and atlas else None
+        has_watts = any(s.get("cw") is not None or s.get("gw") is not None for s in samples)
+        lines += core_lines(columns, self.core_busy, latest.get("cw"), core_chart.watts_size(atlas["small"]) if atlas and has_watts else None)
+        lines += [
+            "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "load", now, top), colour),
+            "Last 10 min · full bar = %s · 5/15 min %s · %s%s | size=11 %s" % (
+                "%d cores" % self.cores if top == self.cores else "%s (peak)" % fmt_load(peak),
+                fmt_load(load5), fmt_load(load15), "" if self.busy is None else " · %d%% busy" % self.busy, MUTED),
+        ]
+
+        # GPU, under the CPU: its 10 minutes, and beside them its cores at the one figure macOS reports
+        lines.append("---")
+        gpu, gpu_cores = self.gpu
+        readings = [s["gpu"] for s in samples if s.get("gpu") is not None]
+        if gpu is None or not readings:
+            lines.append("GPU unavailable | %s" % MUTED)
+        else:
+            gpu_w = latest.get("gw")
+            lines.append("GPU %d%% busy%s%s | color=%s size=13" % (
+                gpu, " · %d cores" % gpu_cores if gpu_cores else "", "" if gpu_w is None else " · " + fmt_watts(gpu_w), gpu_color(gpu)))
+            lines.append("%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "gpu", now, 100), gpu_color(gpu)))
+            group = self.gpu_column_group()
+            if group and atlas:
+                lines.append(drawing_line("@gpu", core_chart.columns_size(group, atlas["small"], cards.BAR_H), " beside=true"))
+            lines.append("Last 10 min · full bar = 100%% · peak %d%% · macOS reports the GPU as one figure | size=11 %s" % (max(readings), MUTED))
+
+        lines.append("---")
+        lines += timeline_lines(self.report)
+
+        # Charger: the watts after the load in the menu bar
+        if self.power:
+            lines.append("---")
+            lines += power_lines(samples, now, latest.get("w"), self.battery)
+
+        # RAM
+        lines.append("---")
+        memory = self.memory
+        if memory is None:
+            lines.append("RAM pressure unavailable | %s" % MUTED)
+        else:
+            level_name, level_color = MEMORY_LEVELS.get(memory["level"], ("unknown", ORANGE))
+            swapping = swap_rate(samples, SWAP_WINDOW_S)
+            lines += [
+                "RAM pressure %d%% · %s | color=%s size=13" % (memory["pressure"], level_name, level_color),
+                "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "mem", now, 100), level_color),
+                "Last 10 min · peak %d%% · swap %.1f GB%s | size=11 %s" % (
+                    max(s["mem"] for s in samples if s.get("mem") is not None), memory["swap_used"] / 1e9,
+                    "" if swapping is None else " · swapping %s" % fmt_rate(swapping), MUTED),
+            ]
+
+        # Heat, where the fan line does not carry it. A Mac without fans (the M3 Air) cools itself by
+        # slowing the CPU, which the note says.
+        if not fans:
+            lines.append("---")
+            if self.heat is None:
+                lines.append("Heat unavailable | %s" % MUTED)
+            else:
+                heat_name, heat_color, heat_effect = HEAT_STATES[self.heat]
+                lines.append("Heat: %s%s | color=%s size=13" % (heat_name, heat_effect, heat_color))
+                if self.fans == []:
+                    lines.append("No fan: macOS slows the CPU at serious or critical | size=11 %s" % MUTED)
+
+        # Top processes
+        lines.append("---")
+        lines.append("Top CPU (100%% = 1 core) | size=11 %s" % MUTED)
+        for name, pct, count in self.processes:
+            label = clean(name if count == 1 else "%s ×%d" % (name, count))
+            if len(label) > 24:
+                label = label[:23] + "…"
+            lines.append("%-25s%5d%% | font=Menlo size=12 %s %s" % (label, round(pct), TEXT, ACTIVITY_MONITOR))
+        lines.append("Open Activity Monitor | %s" % ACTIVITY_MONITOR)
+        return lines
+
+    def emit(self, now_up):
+        """Send the menu to SwiftBar if it changed.
+
+        macOS closes an open submenu when the dropdown around it changes while the pointer is inside
+        the submenu. So while a submenu is open the dropdown is sent unchanged; only the menu bar
+        item, which is not part of the dropdown, keeps moving.
+        """
+        count, counted_up = self.menu_windows
+        submenu_open = count >= 2 and now_up - counted_up <= MENU_WINDOWS_FRESH_S   # the dropdown and a submenu
+        body = self.shown_body if submenu_open and self.shown_body else self.body
+        block = (self.header_text + "\n---\n" + body).encode()
+        if block == self.sent:
+            return
+        self.write(block)
+        self.write(STREAM_SEPARATOR)   # a separate small write: a pipe never splits one
+        self.sent, self.shown_body = block, body
+        self.bytes_out += len(block) + len(STREAM_SEPARATOR)
+
+    def dropdown_open(self, now_up):
+        count, counted_up = self.menu_windows
+        return count >= 1 and now_up - counted_up <= MENU_WINDOWS_FRESH_S
+
+    def charger_w(self):
+        """The charger's watts for the menu bar while it gives power, else None."""
+        watts = self.samples[-1].get("w") if self.samples else None
+        return None if watts is None or watts < CHARGER_MIN_W else watts
+
+    def header_delay(self, now_up):
+        return worst_delay(self.lateness, self.probes, self.probe_started, now_up, now_up - DELAY_WINDOW_S)
+
+    # ----- helper threads -----
+
+    def probe_loop(self):
+        """Start a tiny program every PROBE_S and time it. While one is still starting, the main loop
+        counts the time it has taken so far, so a start that hangs shows as a growing delay."""
+        while True:
+            started = awake_seconds()
+            self.probe_started = started
+            try:
+                pid = os.posix_spawn(self.probe_command[0], self.probe_command, {})
+                os.waitpid(pid, 0)
+                took = awake_seconds() - started
+            except OSError:
+                took = None
+            if took is not None:
+                self.probes.append((awake_seconds(), took))
+            self.probe_started = None
+            time.sleep(max(1.0, PROBE_S - (awake_seconds() - started)))
+
+    def writer_loop(self):
+        """Append history rows. Apart from the files, nothing here can block."""
+        while True:
+            now, load, fields = self.rows.get()
+            try:
+                history.record(now, load, **fields)
+            except OSError:
+                pass
+
+    def window_loop(self):
+        try:
+            windows = MenuWindows()
+        except (OSError, AttributeError):
+            return
+        while True:
+            try:
+                self.menu_windows = (windows.count(), awake_seconds())
+            except (OSError, ValueError):
+                pass
+            time.sleep(1)
+
+    def worker_loop(self):
+        """Everything slow or able to stall: other programs, the summary, the chart, the state file."""
+        due = collections.defaultdict(float)
+        dark = True
+        restart_asked = 0.0
+        cards_drawn = float("-inf")
+
+        def every(name, seconds, now_up):
+            if now_up >= due[name]:
+                due[name] = now_up + seconds
+                return True
+            return False
+
+        while True:
+            now, now_up = time.time(), awake_seconds()
+            try:
+                # First the chores that start no program, then the ones that can hang on starting one.
+                if every("report", REPORT_REFRESH_S, now_up):
+                    try:
+                        report = history.summary(now)
+                    except Exception as error:  # noqa: BLE001 - history is a nice-to-have
+                        report = {"error": str(error)}
+                    if "error" not in report and (not self.report or self.report.get("computed_at") != report["computed_at"]):
+                        save_text(CHART_PAGE, chart.page(report["timeline"], LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S))
+                    self.report = report
+                if every("persist", PERSIST_S, now_up):
+                    save_text(STATE_FILE, json.dumps({"boot": boot_id(), "samples": self.samples}, separators=(",", ":")))
+                if every("cores", SAMPLE_S, now_up):
+                    self.read_energy(now_up)
+                    self.read_cores()
+                # Drawing the cards costs about 0.2 s and each send about 70 KB, which SwiftBar keeps:
+                # every few seconds only while someone looks.
+                if now_up - cards_drawn >= (SAMPLE_S if self.dropdown_open(now_up) else CARDS_CLOSED_S):
+                    self.draw_cards(now, now_up, dark)
+                    cards_drawn = now_up
+                if self.bytes_out > RESTART_AFTER_BYTES and now_up - restart_asked > RESTART_RETRY_S and (
+                        self.bytes_out > RESTART_FORCED_BYTES
+                        or (self.samples and self.samples[-1]["load"] < RESTART_CALM_LOAD
+                            and self.header_delay(now_up) < DELAY_ORANGE_S)):
+                    restart_asked = now_up
+                    run(["/usr/bin/open", "-g", "swiftbar://refreshplugin?name=%s" % PLUGIN_NAME])
+                if every("gpu", GPU_REFRESH_S, now_up):
+                    self.gpu = gpu_stats()
+                if every("top", TOP_REFRESH_S, now_up):
+                    self.processes = top_processes()
+                if every("appearance", APPEARANCE_REFRESH_S, now_up):
+                    dark = dark_appearance()
+            except Exception:  # noqa: BLE001 - a failed chore is retried on its next turn
+                pass
+            time.sleep(1)
+
+    def read_energy(self, now_up):
+        """GPU watts since the last reading."""
+        if not self.energy:
+            return
+        joules = self.energy.read()
+        if self.energy_reading:
+            before, at = self.energy_reading
+            watts = cores.watts_between(before, joules, now_up - at)
+            self.gpu_w = watts.get("GPU Energy")
+        self.energy_reading = (joules, now_up)
+
+    def read_cores(self):
+        """Each core's use since the last call."""
+        ticks = cores.core_ticks()
+        busy = cores.core_busy(self.core_ticks, ticks)
+        self.core_ticks = ticks
+        if busy is not None:
+            self.core_busy = busy
+
+    # ----- restart continuity -----
+
+    def restore(self):
+        """Pick up the last 10 minutes of readings from the previous run, if this is the same boot."""
+        try:
+            with open(STATE_FILE) as f:
+                state = json.load(f)
+            now, now_up = time.time(), awake_seconds()
+            if state.get("boot") == boot_id():
+                self.samples = [s for s in state["samples"]
+                                if now - s["t"] <= GRAPH_WINDOW_S and s.get("up") is not None and s["up"] <= now_up
+                                and "delay" in s]
+        except (OSError, ValueError, KeyError, TypeError):
+            self.samples = []
+        self.memory, self.heat = memory_stats(), thermal_state()
+
+
+def save_text(path, text):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+if __name__ == "__main__":
+    Monitor().run()

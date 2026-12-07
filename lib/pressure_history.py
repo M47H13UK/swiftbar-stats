@@ -1,0 +1,279 @@
+"""Load history and T3 freeze matching for the SwiftBar pressure plugin.
+
+record(now, load, ...)  appends one sample per plugin run to a daily CSV.
+summary(now)            the last 48 hours as a timeline (highest load per 20 minutes, each T3 freeze),
+                        and for the last 7 days how often T3 froze under each slow-down condition.
+
+T3 logs every time its server is blocked for 2 s or more to event-loop-stalls.ndjson. That log
+rotates, so new entries are copied into this module's own file before they can be lost.
+"""
+
+import bisect
+import datetime
+import glob
+import json
+import os
+import time
+
+DATA_DIR = os.path.expanduser("~/Library/Application Support/SwiftBar/data/pressure")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+STALLS_FILE = os.path.join(DATA_DIR, "t3-stalls.csv")
+STALL_LOG = os.path.expanduser("~/.t3/userdata/logs/event-loop-stalls.ndjson")
+
+# One row per sample. Rows written before 2026-11-25 hold only t and load.
+#   gap    awake seconds since the previous sample (the plugin's refresh interval when the Mac keeps up)
+#   mem    RAM pressure %          level  macOS memory pressure level (1 normal, 2 warning, 4 critical)
+#   swap   MB/s swapped in or out since the previous sample
+#   heat   macOS thermal state (0 nominal, 1 fair, 2 serious, 3 critical)
+#   delay  worst delay since the previous sample, in seconds: the monitor's timer firing late or a tiny
+#          program taking long to start. Rows written before 2026-11-29 have none; for those the delay
+#          is how late the sample itself was (see _delay).
+COLUMNS = ("t", "load", "gap", "mem", "level", "swap", "heat", "delay")
+
+REPORT_DAYS = 7
+KEEP_DAYS = 8
+REFRESH_S = 600        # recompute the summary at most every 10 minutes...
+STALL_REFRESH_S = 60   # ...or every minute while new freezes keep arriving
+SAMPLE_GAP_S = 15      # with no recorded gap, a longer wait between samples means nothing was recorded
+DEFAULT_WEIGHT_S = 5   # time credited to a sample whose gap is unknown and not measurable
+TIMELINE_S = 48 * 3600
+TIMELINE_BUCKET_S = 1200
+SUMMARY_VERSION = 6
+
+OLD_SAMPLE_S = 5       # before the delay column, a sample was due this long after the previous one
+DELAY_HIGH_S = 5
+DELAY_SOME_S = 1
+SWAP_ACTIVE_MB_S = 1.0
+HIGH_LOAD = 400
+# RAM under pressure: macOS memory pressure at warning or critical. Swapping to disk: 1 MB/s or more.
+# Mac hot: thermal state serious or critical.
+CONDITIONS = (
+    ("Delay 5 s or more", lambda s: (_delay(s) or 0) >= DELAY_HIGH_S),
+    ("Delay 1 to 5 s", lambda s: DELAY_SOME_S <= (_delay(s) or 0) < DELAY_HIGH_S),
+    ("RAM under pressure", lambda s: s["level"] is not None and s["level"] >= 2),
+    ("Swapping to disk", lambda s: s["swap"] is not None and s["swap"] >= SWAP_ACTIVE_MB_S),
+    ("Mac hot", lambda s: s["heat"] is not None and s["heat"] >= 2),
+    ("Load above %d" % HIGH_LOAD, lambda s: s["load"] > HIGH_LOAD),
+)
+NO_CONDITION = "Calm (none of these)"
+
+
+def record(now, load, gap=None, mem=None, level=None, swap=None, heat=None, delay=None):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fields = ("%d" % now, "%.2f" % load, _field(gap, "%.1f"), _field(mem, "%d"), _field(level, "%d"),
+              _field(swap, "%.2f"), _field(heat, "%d"), _field(delay, "%.2f"))
+    with open(_day_file(now), "a") as f:
+        f.write(",".join(fields) + "\n")
+
+
+def summary(now):
+    state = _load_state()
+    changed = _import_stalls(state, now)
+    age = now - state.get("summary_at", 0)
+    stale = state.get("summary", {}).get("version") != SUMMARY_VERSION or age > REFRESH_S
+    if stale or (state.get("stalls_pending") and age > STALL_REFRESH_S):
+        _prune(now)
+        state["summary"] = _summarise(now)
+        state["summary_at"] = now
+        state["stalls_pending"] = False
+        changed = True
+    if changed:
+        _save_state(state)
+    return state["summary"]
+
+
+# ---------- internals ----------
+
+def _field(value, fmt):
+    return "" if value is None else fmt % value
+
+
+def _delay(sample):
+    """Seconds of delay at this sample, or None if nothing tells."""
+    if sample["delay"] is not None:
+        return sample["delay"]
+    if sample["gap"] is not None:
+        return max(0.0, sample["gap"] - OLD_SAMPLE_S)
+    return None
+
+
+def _day_file(ts):
+    return os.path.join(DATA_DIR, "load-%s.csv" % time.strftime("%Y-%m-%d", time.localtime(ts)))
+
+
+def _load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (STATE_FILE, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(state, f, separators=(",", ":"))
+    os.replace(tmp, STATE_FILE)
+
+
+def _import_stalls(state, now):
+    """Copy stalls newer than the cursor into STALLS_FILE. Returns whether `state` changed."""
+    try:
+        mtime = os.path.getmtime(STALL_LOG)
+    except OSError:
+        return False
+    if mtime == state.get("stall_log_mtime"):
+        return False
+    state["stall_log_mtime"] = mtime
+    cursor = state.setdefault("stall_cursor", now)  # older stalls have no load data to match
+    rows = []
+    with open(STALL_LOG) as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+                t = datetime.datetime.strptime(entry["time"], "%Y-%m-%dT%H:%M:%S.%fZ") \
+                    .replace(tzinfo=datetime.timezone.utc).timestamp()
+                delay_ms = int(entry["delayMaxMs"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if t > cursor:
+                rows.append((t, delay_ms))
+    if rows:
+        with open(STALLS_FILE, "a") as f:
+            f.writelines("%.3f,%d\n" % row for row in rows)
+        state["stall_cursor"] = max(t for t, _ in rows)
+        state["stalls_pending"] = True
+    return True
+
+
+def _read_csv(paths, since, width=2):
+    """Rows at or after `since` as tuples of `width` floats, sorted by time. Missing or empty fields are None."""
+    rows = []
+    for path in paths:
+        try:
+            with open(path) as f:
+                for line in f:
+                    parts = line.rstrip("\n").split(",")
+                    try:
+                        t = float(parts[0])
+                        if t < since:
+                            continue
+                        values = [float(part) if part else None for part in parts[1:width]]
+                    except ValueError:
+                        continue
+                    rows.append((t, *values, *([None] * (width - 1 - len(values)))))
+        except OSError:
+            continue
+    rows.sort(key=lambda row: row[0])
+    return rows
+
+
+def _intervals(samples):
+    """Give each sample the interval that ended at it.
+
+    weight  awake seconds the sample stands for
+    span    seconds before the sample in which a freeze still belongs to it
+    """
+    previous_t = None
+    for sample in samples:
+        wall = None if previous_t is None else sample["t"] - previous_t
+        if sample["gap"] is not None and wall is not None:
+            # The gap is measured on a clock that stops during sleep, so it is the real waiting
+            # time however long it is, and T3 cannot freeze while the Mac sleeps.
+            # Sample times are whole seconds, hence the tolerance before distrusting the gap.
+            sample["weight"] = sample["gap"] if sample["gap"] <= wall + 2 else wall
+            sample["span"] = wall
+        elif wall is not None and wall <= SAMPLE_GAP_S:
+            sample["weight"], sample["span"] = wall, wall
+        else:
+            sample["weight"], sample["span"] = DEFAULT_WEIGHT_S, SAMPLE_GAP_S
+        previous_t = sample["t"]
+
+
+def _sample_for(samples, times, t):
+    """The sample whose interval contains a freeze at `t`, else the nearest one within SAMPLE_GAP_S."""
+    i = bisect.bisect_left(times, t)
+    if i < len(samples) and times[i] - t <= samples[i]["span"]:
+        return samples[i]
+    near = [j for j in (i - 1, i) if 0 <= j < len(samples) and abs(times[j] - t) <= SAMPLE_GAP_S]
+    return samples[min(near, key=lambda j: abs(times[j] - t))] if near else None
+
+
+def _timeline(samples, stalls, now):
+    """The last TIMELINE_S seconds: highest load and worst delay per clock-aligned bucket and per
+    clock minute (None where nothing was recorded), and every T3 freeze as [time, seconds]."""
+    start = now - TIMELINE_S
+    first = start - start % TIMELINE_BUCKET_S
+    first_minute = start - start % 60
+    buckets, minutes = (int((now - first) // TIMELINE_BUCKET_S) + 1), (int((now - first_minute) // 60) + 1)
+    peaks, delays = [None] * buckets, [None] * buckets
+    minute_peaks, minute_delays = [None] * minutes, [None] * minutes
+    for sample in samples:
+        if start <= sample["t"] <= now:
+            for value, coarse, fine in ((sample["load"], peaks, minute_peaks), (_delay(sample), delays, minute_delays)):
+                if value is None:
+                    continue
+                for values, origin, size in ((coarse, first, TIMELINE_BUCKET_S), (fine, first_minute, 60)):
+                    i = int((sample["t"] - origin) // size)
+                    if values[i] is None or value > values[i]:
+                        values[i] = value
+    tidy = lambda values: [None if v is None else round(v, 1 if v < 10 else None) for v in values]  # noqa: E731
+    return {"start": start, "end": now, "first_bucket": first, "bucket_s": TIMELINE_BUCKET_S,
+            "peaks": peaks, "delays": tidy(delays),
+            "first_minute": first_minute, "minutes": tidy(minute_peaks), "minute_delays": tidy(minute_delays),
+            "freezes": [[t, delay_ms / 1000] for t, delay_ms in stalls if start <= t <= now]}
+
+
+def _conditions(samples, stalls):
+    """Hours spent under each slow-down condition and the T3 freezes that fell in them.
+
+    Conditions need the columns added on 2026-11-25; earlier rows are left out.
+    """
+    samples = [sample for sample in samples if any(sample[column] is not None for column in COLUMNS[2:])]
+    if not samples:
+        return None
+    names = [name for name, _ in CONDITIONS] + [NO_CONDITION]
+    seconds = dict.fromkeys(names, 0.0)
+    freezes = dict.fromkeys(names, 0)
+    for sample in samples:
+        sample["conditions"] = [name for name, test in CONDITIONS if test(sample)] or [NO_CONDITION]
+        for name in sample["conditions"]:
+            seconds[name] += sample["weight"]
+    times = [sample["t"] for sample in samples]
+    unmatched = 0
+    for t, _ in stalls:
+        if t < times[0] - SAMPLE_GAP_S:
+            continue
+        sample = _sample_for(samples, times, t)
+        if sample is None:
+            unmatched += 1
+            continue
+        for name in sample["conditions"]:
+            freezes[name] += 1
+    return {"rows": [{"name": name, "hours": seconds[name] / 3600, "freezes": freezes[name]} for name in names],
+            "since": samples[0]["t"], "hours": sum(sample["weight"] for sample in samples) / 3600,
+            "unmatched": unmatched}
+
+
+def _summarise(now):
+    since = now - REPORT_DAYS * 86400
+    paths = sorted(glob.glob(os.path.join(DATA_DIR, "load-*.csv")))
+    samples = [dict(zip(COLUMNS, row)) for row in _read_csv(paths, since, len(COLUMNS))]
+    stalls = _read_csv([STALLS_FILE], since)
+    _intervals(samples)
+    return {"version": SUMMARY_VERSION, "computed_at": now,
+            "timeline": _timeline(samples, stalls, now), "conditions": _conditions(samples, stalls)}
+
+
+def _prune(now):
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(now - KEEP_DAYS * 86400))
+    for path in glob.glob(os.path.join(DATA_DIR, "load-*.csv")):
+        if os.path.basename(path)[5:15] < cutoff:
+            os.remove(path)
+    stalls = _read_csv([STALLS_FILE], now - KEEP_DAYS * 86400)
+    if os.path.exists(STALLS_FILE):
+        tmp = "%s.%d.tmp" % (STALLS_FILE, os.getpid())
+        with open(tmp, "w") as f:
+            f.writelines("%.3f,%d\n" % (t, d) for t, d in stalls)
+        os.replace(tmp, STALLS_FILE)

@@ -1,0 +1,9 @@
+# Machine-local: history, caches, generated files
+/data/
+/Diagnostics/
+/Plugins/Users/
+/bin/pill
+__pycache__/
+*.pyc
+*.tmp
+.DS_Store

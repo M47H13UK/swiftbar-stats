@@ -1,0 +1,10 @@
+#!/bin/sh
+# Quit SwiftBar and start it again without T3 Code's T3CODE_* variables.
+# When a T3 thread's Claude process exits, T3 SIGKILLs every process started since then that carries
+# that thread's T3CODE_CLAUDE_CLI variable, and `open` hands the caller's environment to the app: a
+# SwiftBar started from an agent shell vanished from the menu bar once that thread went idle (2026-12-06).
+osascript -e 'quit app "SwiftBar"' >/dev/null 2>&1
+i=0
+while pgrep -x SwiftBar >/dev/null && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
+# shellcheck disable=SC2046  # one -u argument per variable name
+env $(env | sed -n 's/^\(T3CODE_[A-Za-z0-9_]*\)=.*/-u \1/p') open -a SwiftBar
