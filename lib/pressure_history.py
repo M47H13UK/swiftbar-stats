@@ -2,7 +2,8 @@
 
 record(now, load, ...)  appends one sample per plugin run to a daily CSV.
 summary(now)            the last 48 hours as a timeline (highest load and the whole Mac's watts per 20
-                        minutes, each T3 freeze), and for the last 7 days how often T3 froze under each slow-down condition.
+                        minutes, each T3 freeze), the last 7 days per minute for the larger chart ("page"),
+                        and for the last 7 days how often T3 froze under each slow-down condition.
 
 T3 logs every time its server is blocked for 2 s or more to event-loop-stalls.ndjson. That log
 rotates, so new entries are copied into this module's own file before they can be lost.
@@ -40,7 +41,7 @@ SAMPLE_GAP_S = 15      # with no recorded gap, a longer wait between samples mea
 DEFAULT_WEIGHT_S = 5   # time credited to a sample whose gap is unknown and not measurable
 TIMELINE_S = 48 * 3600
 TIMELINE_BUCKET_S = 1200
-SUMMARY_VERSION = 8   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
+SUMMARY_VERSION = 9   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
 
 OLD_SAMPLE_S = 5       # before the delay column, a sample was due this long after the previous one
 DELAY_HIGH_S = 5
@@ -202,11 +203,11 @@ def _sample_for(samples, times, t):
     return samples[min(near, key=lambda j: abs(times[j] - t))] if near else None
 
 
-def _timeline(samples, stalls, now):
-    """The last TIMELINE_S seconds per clock-aligned bucket and per clock minute (None where nothing was
+def _timeline(samples, stalls, now, span=TIMELINE_S):
+    """The last `span` seconds per clock-aligned bucket and per clock minute (None where nothing was
     recorded): the highest load, the worst delay, and the whole Mac's average and highest watts; and
     every T3 freeze as [time, seconds]."""
-    start = now - TIMELINE_S
+    start = now - span
     first = start - start % TIMELINE_BUCKET_S
     first_minute = start - start % 60
     buckets, minutes = (int((now - first) // TIMELINE_BUCKET_S) + 1), (int((now - first_minute) // 60) + 1)
@@ -257,7 +258,7 @@ def _conditions(samples, stalls):
         for name in sample["conditions"]:
             seconds[name] += sample["weight"]
     times = [sample["t"] for sample in samples]
-    unmatched = 0
+    unmatched = matched = 0
     for t, _ in stalls:
         if t < times[0] - SAMPLE_GAP_S:
             continue
@@ -265,11 +266,12 @@ def _conditions(samples, stalls):
         if sample is None:
             unmatched += 1
             continue
+        matched += 1
         for name in sample["conditions"]:
             freezes[name] += 1
     return {"rows": [{"name": name, "hours": seconds[name] / 3600, "freezes": freezes[name]} for name in names],
             "since": samples[0]["t"], "hours": sum(sample["weight"] for sample in samples) / 3600,
-            "unmatched": unmatched}
+            "freezes": matched, "unmatched": unmatched}
 
 
 def _summarise(now):
@@ -278,8 +280,11 @@ def _summarise(now):
     samples = [dict(zip(COLUMNS, row)) for row in _read_csv(paths, since, len(COLUMNS))]
     stalls = _read_csv([STALLS_FILE], since)
     _intervals(samples)
-    return {"version": SUMMARY_VERSION, "computed_at": now,
-            "timeline": _timeline(samples, stalls, now), "conditions": _conditions(samples, stalls)}
+    page = _timeline(samples, stalls, now, REPORT_DAYS * 86400)
+    page = {key: page[key] for key in ("end", "first_minute", "minutes", "minute_delays", "minute_power",
+                                       "minute_power_counts", "minute_power_peaks", "freezes")}
+    return {"version": SUMMARY_VERSION, "computed_at": now, "timeline": _timeline(samples, stalls, now),
+            "page": page, "conditions": _conditions(samples, stalls)}
 
 
 def _prune(now):

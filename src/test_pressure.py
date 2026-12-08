@@ -96,7 +96,13 @@ results += [check("chart is a PNG", png[:8], b"\x89PNG\r\n\x1a\n"),
 page = chart.page(tl, 150, 400, 1, 5)
 embedded = json.loads(page[page.index("const D = ") + 10:page.index(";\nconst RANGES")])
 results += [check("page carries the minute data and limits", (embedded["minutes"] == tl["minutes"], embedded["delays"] == tl["minute_delays"], embedded["green"], embedded["orange"], embedded["delayOrange"], embedded["delayRed"], len(embedded["freezes"])), (True, True, 150, 400, 1, 5, 4)),
-            check("page has no placeholder left", "__DATA__" in page, False)]
+            check("page has no placeholder left", "__DATA__" in page, False),
+            check("page: no arrows; swipe, drag and pinch move the window; 7 days to pick", ('id="older"' in page, 'addEventListener("wheel"' in page, "e.ctrlKey" in page, '"mousedown"' in page, '["7 d", 10080]' in page),
+                  (False, True, True, True, True)),
+            check("the summary carries 7 days per minute for the page", (round((s["page"]["end"] - s["page"]["first_minute"]) / 86400), len(s["page"]["minutes"]) >= 7 * 1440, sorted(s["page"])),
+                  (7, True, ["end", "first_minute", "freezes", "minute_delays", "minute_power", "minute_power_counts", "minute_power_peaks", "minutes"])),
+            check("conditions count the freezes they matched: at least any one row's, at most all of them", (isinstance(s["conditions"]["freezes"], int),
+                  max(r["freezes"] for r in s["conditions"]["rows"]) <= s["conditions"]["freezes"] <= sum(r["freezes"] for r in s["conditions"]["rows"])), (True, True))]
 
 # ---- delay and the menu bar item
 late, probes = [(100.0, 0.02), (108.0, 0.4), (111.0, 0.03)], [(101.0, 0.01), (109.0, 2.5)]
@@ -157,29 +163,43 @@ results += [check("disk space rounded down: GB under 10 with a decimal, whole GB
             check("the RAM heading with the disk beside it fits the card at its widest, the ⓘ kept clear", (cards._width("RAM pressure 100% · critical", p.pill.load_atlas()["head"]) + (cards.BESIDE_GAP + cards.INFO_D + cards.INFO_GAP) * cards.SCALE
                   + cards._width("Disk 9.9 GB free", p.pill.load_atlas()["head"])) <= (cards.WIDTH - 2 * cards.PAD_X) * cards.SCALE, True),
             check("the startup disk is read", (lambda d: d is not None and 0 <= d[0] <= d[1])(p.disk_space()), True)]
-watt_samples = [{"t": 1000.0, "w": 0.0}, {"t": 1300.0, "w": 58.0}, {"t": 1595.0, "w": 54.0}]
-charging = {"plugged": True, "charging": True, "full": False, "percent": 78, "rating": 65, "battery_w": 1.07}
-lines = p.power_lines(watt_samples, 1600.0, 54.2, charging)
-def charger_line(watts, battery_w, **state):
-    return p.power_lines(watt_samples, 1600.0, watts, dict(charging, battery_w=battery_w, **state))[0].split(" | ")[0]
-results += [check("dropdown charger line: charging, at the battery's own watts", untip(lines[0]), "Charger 54 W · charging the battery at 1.1 W · battery 78%% | color=%s size=13" % p.GREEN),
-            check("dropdown charger footnote: bar is the charger's rating, then what the Mac uses", lines[2].split(" | ")[0], "Last 10 min · full bar = 65 W charger · peak 58 W · Mac uses 53 W"),
-            check("charger and battery sharing: the split in 5% steps, orange", untip(p.power_lines(watt_samples, 1600.0, 64.0, dict(charging, charging=False, battery_w=-12.0))[0]),
-                  "Charger 64 W · 85%% from charger, 15%% from battery · battery 78%% | color=%s size=13" % p.ORANGE),
-            check("sharing: the Mac uses the charger's and the battery's watts together", p.power_lines(watt_samples, 1600.0, 64.0, dict(charging, charging=False, battery_w=-12.0))[2].split(" | ")[0].endswith("Mac uses 76 W"), True),
-            check("sharing: each side shows at least 5%", [charger_line(64.0, -1.2, charging=False), charger_line(2.0, -60.0, charging=False)],
-                  ["Charger 64 W · 95% from charger, 5% from battery · battery 78%", "Charger 2 W · 5% from charger, 95% from battery · battery 78%"]),
-            check("pass-through: battery full or held, or under 1 W either way while macOS still says charging", [
-                charger_line(8.0, 0.0, charging=False, full=True), charger_line(8.0, 0.0, charging=False, full=False), charger_line(30.0, 0.6), charger_line(30.0, -0.9, charging=False)],
-                  ["Charger 8 W · pass-through · battery 78%"] * 2 + ["Charger 30 W · pass-through · battery 78%"] * 2),
-            check("no battery figure: no state named", charger_line(30.0, None), "Charger 30 W · battery 78%"),
-            check("a charger above its rating: the bar follows the peak", p.power_lines([{"t": 1595.0, "w": 70.0}], 1600.0, 70.0, charging)[2].split(" · ")[1], "full bar = 70 W (peak)"),
-            check("on battery", untip(p.power_lines(watt_samples, 1600.0, 0.0, dict(charging, plugged=False, charging=False, battery_w=-9.84))), ["On battery · 78%% · Mac uses 9.8 W | %s size=13" % p.TEXT]),
-            check("no readings at all", untip(p.power_lines([], 1600.0, None, None)), ["Charger unavailable | %s" % p.MUTED]),
-            check("'Mac uses' follows the whole Mac's watts when known, plugged in and on battery, like the power line", (
-                p.power_lines(watt_samples, 1600.0, 54.2, charging, 20.6)[2].split(" | ")[0].endswith("Mac uses 21 W"),
-                untip(p.power_lines(watt_samples, 1600.0, 0.0, dict(charging, plugged=False, charging=False, battery_w=-9.84), 12.3))[0].split(" | ")[0]),
-                  (True, "On battery · 78% · Mac uses 12 W"))]
+charging = {"plugged": True, "charging": True, "full": False, "percent": 78, "rating": 65, "battery_w": 15.0}
+def flow(watts, battery_w, mac_w=None, **state):
+    return p.power_flow(watts, None if battery_w == "none" else dict(charging, battery_w=battery_w, **state), mac_w)
+def heads(f): return (f["head"], f["colour"], [label for label, _, _ in f["segments"]], f["sentence"])
+G, O, BLUE, GREY = p.rgb(p.GREEN), p.rgb(p.ORANGE), p.MAC_BLUE, p.BATTERY_GREY
+results += [check("charging: the charger's watts split between the Mac and the battery, shares adding up to 100", heads(flow(60.0, 15.0)),
+                  ("Charging · battery 78%", p.GREEN, ["Mac 45 W · 75%", "Battery 15 W · 25%"], "Charger gives 60 W: 45 W run the Mac, 15 W charge the battery")),
+            check("charging: the Mac blue, the battery green", [colour for _, _, colour in flow(60.0, 15.0)["segments"]], [BLUE, G]),
+            check("battery full: all of it runs the Mac", heads(flow(68.0, 0.2, full=True, percent=100, charging=False)),
+                  ("Plugged in · battery full 100%", p.GREEN, ["Mac 68 W · 100%"], "Charger gives 68 W: all of it runs the Mac")),
+            check("held below full (under 1 W either way): not charging", heads(flow(20.0, -0.9, percent=80, charging=False)),
+                  ("Plugged in · not charging · battery 80%", p.GREEN, ["Mac 20 W · 100%"], "Charger gives 20 W: all of it runs the Mac")),
+            check("charger too weak: the Mac's watts from the charger and the battery, orange", heads(flow(70.0, -20.0, percent=64, charging=False)),
+                  ("Charger too weak · battery draining · 64%", p.ORANGE, ["Charger 70 W · 78%", "Battery 20 W · 22%"], "Mac uses 90 W: 70 W from the charger, 20 W from the battery")),
+            check("too weak: the charger green, the battery orange", [colour for _, _, colour in flow(70.0, -20.0)["segments"]], [G, O]),
+            check("the battery takes more than the charger's reading: all of it charges the battery", heads(flow(5.0, 6.0))[2:],
+                  (["Battery 6.0 W · 100%"], "Charger gives 5.0 W: all of it charges the battery")),
+            check("on battery: the whole Mac's watts, else the battery's own", [heads(flow(0.0, -9.84, None, plugged=False, charging=False)), heads(flow(None, -9.84, 12.3, plugged=False, charging=False))],
+                  [("On battery · 78%", None, ["Battery 9.8 W · 100%"], "Mac uses 9.8 W: all of it from the battery"),
+                   ("On battery · 78%", None, ["Battery 12 W · 100%"], "Mac uses 12 W: all of it from the battery")]),
+            check("plugged in before the battery's first reading: no split yet", heads(p.power_flow(30.0, dict(charging, battery_w=None))),
+                  ("Plugged in · charger 30 W", p.GREEN, [], "Waiting for the battery's reading to split it")),
+            check("shares: whole percents that add up to 100", [p.bars.shares(w) for w in ([45, 15], [1, 1, 1], [70, 20], [0, 0])], [[75, 25], [34, 33, 33], [78, 22], [0, 0]]),
+            check("the card: state, split bar, sentence", untip(p.power_lines(60.0, dict(charging, battery_w=15.0))),
+                  ["Charging · battery 78%% | color=%s size=13" % p.GREEN, "| image=@split width=476 height=%d" % p.SPLIT_H,
+                   "Charger gives 60 W: 45 W run the Mac, 15 W charge the battery | size=11 " + p.TEXT]),
+            check("the card on battery: the text colour, the battery's tooltip", (p.power_lines(0.0, dict(charging, battery_w=-9.84))[0].split(" | ")[1].startswith(p.TEXT), p.BATTERY_TIP.split("\n")[0][:10] in p.power_lines(0.0, dict(charging, battery_w=-9.84))[0]), (True, True)),
+            check("no readings at all", untip(p.power_lines(None, None)), ["Charger unavailable | %s" % p.MUTED])]
+split_drawn = []
+class SplitView:
+    width, height, line_height = 952, 22, 24
+    def fill(self, x0, y0, x1, y1, rgba): split_drawn.append(("fill", x0, x1, rgba[:3]))
+    def text_width(self, text, font=None): return 6 * len(text)
+    def text(self, x, y, text, rgb, font=None, under=None): split_drawn.append(("text", x, text, rgb))
+p.bars.split(SplitView(), flow(60.0, 15.0)["segments"])
+results += [check("split bar: segments by share with a 1 pt gap, the last to the edge, labels inside, white on blue",
+                  [d for d in split_drawn], [("fill", 0, 712, BLUE), ("text", 6, "Mac 45 W · 75%", p.bars.WHITE), ("fill", 714, 952, G), ("text", 720, "Battery 15 W · 25%", p.bars.INK)])]
 results += [check("SMC request keeps the C layout", (p.ctypes.sizeof(p._SMCKeyData), p._SMCKeyData.info.offset, p._SMCKeyData.result.offset, p._SMCKeyData.data32.offset, p._SMCKeyData.bytes.offset), (80, 28, 40, 44, 48))]
 try:
     real = p.Power()
@@ -236,7 +256,7 @@ monitor.menu_windows = (2, up + 3); monitor.emit(up + 7)            # the same a
 results += [check("a stale answer about submenus does not hold the dropdown", sent[-2].decode().split("---\n", 1)[1], "changed dropdown\n")]
 monitor.body = "changed again\n"; monitor.menu_windows = (1, up + 8); monitor.emit(up + 8)
 results += [check("with only the dropdown open it moves on", sent[-2].decode().split("---\n", 1)[1], "changed again\n"),
-            check("unplugged: no watts in the menu bar, on battery in the dropdown", ("W" in monitor.header[0], "On battery · 78% · Mac uses 5.0 W" in first[0].decode()), (False, True))]
+            check("unplugged: no watts in the menu bar, on battery in the dropdown", ("W" in monitor.header[0], "Mac uses 5.0 W: all of it from the battery" in first[0].decode()), (False, True))]
 
 plugged = p.Monitor(write=[].append, power=FakePower([50.0, 52.0, 54.0, 56.0, 58.0, 20.0], charging))
 plugged.power.temp_c = 90.4
@@ -246,7 +266,7 @@ first_header = plugged.header[0]
 plugged.tick(time.time(), up + 5)                                     # second sample: the mean of the four readings since
 results += [check("plugged in: the first reading shows at once", first_header.endswith(" · 50W"), True),
             check("plugged in: watts are averaged over the readings since the last sample", (plugged.samples[-1]["w"], plugged.header[0].endswith(" · 48W")), (48.0, True)),
-            check("plugged in: the dropdown has the charger section", "Charger 48 W · charging the battery at 1.1 W · battery 78%" in plugged.body, True)]
+            check("plugged in: the dropdown has the charger card", ("Charging · battery 78%" in plugged.body, "Charger gives 48 W: 33 W run the Mac, 15 W charge the battery" in plugged.body), (True, True))]
 def cpu_card_top(body):
     """The CPU card's heading and the line under it, without their parameters."""
     lines = body.split("\n")
@@ -277,10 +297,11 @@ results += [check("M5 Pro layout: Super first, numbered after the Performance co
             check("watts between two energy readings; a counter that went back is left out", cores.watts_between({"GPU Energy": 10.0, "CPU Energy": 50.0}, {"GPU Energy": 12.5, "CPU Energy": 40.0}, 5.0),
                   {"GPU Energy": 0.5}),
             check("watts format", [p.fmt_watts(0.14), p.fmt_watts(9.94), p.fmt_watts(53.04)], ["0.1 W", "9.9 W", "53 W"]),
-            check("fan line: each fan, the fastest one's share of its highest speed, the heat; the worse colour wins", [
-                p.fan_line([(4307.0, 7826.0), (4658.0, 7826.0)], 1), p.fan_line([(1500.0, 7826.0)], 0), p.fan_line([(6400.0, 7826.0)], 1), p.fan_line([(1500.0, 7826.0)], 2)],
-                  ["Fans 4,307 · 4,658 rpm · 60%% of max speed · heat fair | color=%s size=13" % p.ORANGE, "Fans 1,500 rpm · 19%% of max speed · heat nominal | color=%s size=13" % p.GREEN,
-                   "Fans 6,400 rpm · 82%% of max speed · heat fair | color=%s size=13" % p.RED, "Fans 1,500 rpm · 19%% of max speed · heat serious · CPU may be slowed | color=%s size=13" % p.ORANGE]),
+            check("fan line: the faster fan's share of its top speed, then each fan's speed; no heat", [
+                p.fan_line([(4307.0, 7826.0), (4658.0, 7826.0)]), p.fan_line([(1500.0, 7826.0)]), p.fan_line([(6400.0, 7826.0)])],
+                  ["Fans 60%% of top speed · fan 1 4,307 rpm · fan 2 4,658 rpm | color=%s size=13" % p.ORANGE, "Fan 19%% of top speed · 1,500 rpm | color=%s size=13" % p.GREEN,
+                   "Fan 82%% of top speed · 6,400 rpm | color=%s size=13" % p.RED]),
+            check("temperature line: says when the heat slows the CPU", [" · CPU slowed by heat |" in p.temp_line(70.0, heat) for heat in (0, 1, 2, 3, None)], [False, False, True, True, False]),
             check("temperature line: green under 85% of the throttle point, orange to 95%, red from there", [
                 (line.split(" | ")[0], line.split("color=")[1].split()[0]) for line in (p.temp_line(c, 0) for c in (62.3, 92.9, 93.6, 103.9, 104.6, 121.0))],
                   [("Temperature 62 °C · 57% of the 110 °C throttle point", p.GREEN), ("Temperature 93 °C · 84% of the 110 °C throttle point", p.GREEN),
@@ -289,7 +310,7 @@ results += [check("M5 Pro layout: Super first, numbered after the Performance co
             check("temperature line: macOS's heat state wins when it is worse; none without a reading", [
                 p.temp_line(70.0, 2).split("color=")[1].split()[0], p.temp_line(70.0, 3).split("color=")[1].split()[0], p.temp_line(104.6, 2).split("color=")[1].split()[0],
                 p.temp_line(70.0, None).split("color=")[1].split()[0], p.temp_line(None, 3)], [p.ORANGE, p.RED, p.RED, p.GREEN, None]),
-            check("fan line: stopped fans, unknown heat, no fans, unknown fans", [p.fan_line([(0.0, 7826.0), (0.0, 7826.0)], None), p.fan_line([], 1), p.fan_line(None, 1)],
+            check("fan line: stopped fans, no fans, unknown fans", [p.fan_line([(0.0, 7826.0), (0.0, 7826.0)]), p.fan_line([]), p.fan_line(None)],
                   ["Fans off | color=%s size=13" % p.GREEN, None, None])]
 
 def wait_for(condition):
@@ -345,9 +366,10 @@ p.thermal_state = real_thermal_state
 lines = fanned.body_lines(time.time(), up)                            # the sections the cards are drawn from
 cpu_at = next(i for i, line in enumerate(lines) if line.startswith("CPU load "))
 gpu_at = next(i for i, line in enumerate(lines) if line.startswith("GPU "))
-results += [check("with fans: fans and heat open the dropdown on one line", untip(lines[0]), "Fans 4,307 · 4,658 rpm · 60%% of max speed · heat fair | color=%s size=13" % p.ORANGE),
-            check("under the CPU load line: the columns, busy cores with Apple's CPU watts, the watts plot", (lines[cpu_at + 1].startswith("| image=@cores "), lines[cpu_at + 2], lines[cpu_at + 3].startswith("| image=@watts ")),
-                  (True, "10 of 18 cores busy (over half the time) · CPU 53 W | size=12 %s" % p.TEXT, True)),
+results += [check("with fans: the fans open the dropdown, without the heat", untip(lines[0]), "Fans 60%% of top speed · fan 1 4,307 rpm · fan 2 4,658 rpm | color=%s size=13" % p.ORANGE),
+            check("CPU heading ends with Apple's CPU watts", untip(lines[cpu_at]).split(" | ")[0].endswith(" waiting · 53 W"), True),
+            check("under the CPU load line: the columns, busy cores, the watts plot", (lines[cpu_at + 1].startswith("| image=@cores "), lines[cpu_at + 2], lines[cpu_at + 3].startswith("| image=@watts ")),
+                  (True, "10 of 18 cores busy (over half the time) | size=12 %s" % p.TEXT, True)),
             check("GPU section: watts in the heading, its 10 minutes with its columns beside them, saying macOS gives one figure",
                   (lines[gpu_at].split(" | ")[0], lines[gpu_at + 1].endswith("color=%s" % p.GREEN), lines[gpu_at + 2].startswith("| image=@gpu "), lines[gpu_at + 2].endswith(" beside=true"),
                    lines[gpu_at + 3].split(" | ")[0].endswith("· macOS reports the GPU as one figure")),
@@ -465,7 +487,7 @@ results += [check("power line: the watts now, the 48 h average and peak, and sin
                   ([], "Power use 9.0 W now · nothing recorded yet")),
             check("timeline card: load chart without its time axis, power line, power chart with the axis, then the freezes submenu; the legend is in the tooltip",
                   [line.split(" ")[0] if not line.startswith("| image=") else line.split()[1] for line in p.timeline_lines(report, 21.24)[:5]],
-                  ["Last", "image=@chart-bare", "Power", "image=@power", "When"]),
+                  ["Last", "image=@chart-bare", "Power", "image=@power", "What"]),
             check("the bare load chart is its axis shorter, and still opens the larger charts", (chart.BARE_HEIGHT, "href=file://" in p.timeline_lines(report, 21.24)[1]), (chart.HEIGHT - chart.AXIS_H + 1, True)),
             check("timeline card without watts: the note explains the delay line as before", p.timeline_lines(dict(report, timeline=dict(empty_power, power_mean=None, power_since=None)), None)[2].split(" | ")[0],
                   "Bars: highest load per 20 min · line above them: delay of 1 s or more · ▼ T3 froze 5 s or more"),
@@ -486,7 +508,7 @@ metered.report = report
 mlines = metered.body_lines(time.time(), up + 6)
 starts = [line.split(" ")[0] for line in mlines]
 results += [check("in the dropdown the power line sits in the 48-hour card, under the load chart", (
-                mlines[starts.index("Power") - 1].startswith("| image=@chart-bare "), starts.index("Last") < starts.index("Power") < starts.index("When") < starts.index("Charger")), (True, True))]
+                mlines[starts.index("Power") - 1].startswith("| image=@chart-bare "), starts.index("Last") < starts.index("Power") < starts.index("What") < starts.index("Charging")), (True, True))]
 
 # ---- tooltips: an ⓘ on every card, the explanation when the pointer rests on it
 heads = [line for line in mlines if line != "---" and (mlines.index(line) == 0 or mlines[mlines.index(line) - 1] == "---")]
@@ -512,18 +534,45 @@ results += [check("swap rate over the window", p.swap_rate([{"up": 0, "sw": 0}, 
             check("swap rate: counter reset", p.swap_rate([{"up": 40, "sw": 900e6}, {"up": 100, "sw": 400e6}], 60), None),
             check("swap rate: one sample", p.swap_rate([{"up": 100, "sw": 400e6}], 60), None),
             check("rate format", (p.fmt_rate(0), p.fmt_rate(9.94), p.fmt_rate(95.4)), ("0.0 MB/s", "9.9 MB/s", "95 MB/s")),
-            check("delay format, rounded down in steps", [p.fmt_delay(v) for v in (1, 1.6, 9.9, 12, 48, 59.9, 60, 119, 1213)], ["1s", "1s", "9s", "10s", "45s", "55s", "1m", "1m", "20m"]),
-            check("bar: empty, tiny, half, full, over", [p.bar(f, 4) for f in (0, 0.001, 0.5, 1, 3)], ["    ", "▏   ", "██  ", "████", "████"]),
-            check("bar: eighths", p.bar(0.3125, 4), "█▎  ")]
-table = p.condition_lines({"since": 0, "hours": 100.0, "unmatched": 0, "rows": [
-    {"name": "Delay 5 s or more", "hours": 1.2, "freezes": 28}, {"name": "RAM under pressure", "hours": 34.0, "freezes": 65},
-    {"name": "Mac hot", "hours": 0.0, "freezes": 0}, {"name": "Load above 400", "hours": 5.5, "freezes": 44},
-    {"name": "Swapping to disk", "hours": 0.1, "freezes": 3}, {"name": h.NO_CONDITION, "hours": 57.1, "freezes": 36}]})
-rows = [line.split(" | ") for line in table]
-names = [text[:21].strip() for text, _ in rows[2:8]]
-results += [check("takeaway names the worst condition", rows[0][0], "Most freezes: Delay 5 s or more · 23 an hour · 37× the calm rate"),
-            check("rows ranked by rate, calm after them, unmeasured last", names, ["Delay 5 s or more", "Load above 400", "RAM under pressure", h.NO_CONDITION, "Swapping to disk", "Mac hot"]),
-            check("header and rows share one font and width", ({params.split(" color")[0] for _, params in rows[1:6]}, len({len(text) for text, _ in rows[1:6]})), ({"font=Menlo size=12 trim=false"}, 1)),
-            check("colours: 10× calm red, 3× orange, calm green", [params.split("color=")[1] for _, params in rows[2:6]], [p.RED, p.RED, p.ORANGE, p.GREEN]),
-            check("too little data and never happened are said, not rated", [text[21:].strip() for text, _ in rows[6:8]], ["too little data (6 min)", "has not happened"])]
+            check("delay format, rounded down in steps", [p.fmt_delay(v) for v in (1, 1.6, 9.9, 12, 48, 59.9, 60, 119, 1213)], ["1s", "1s", "9s", "10s", "45s", "55s", "1m", "1m", "20m"])]
+rows7 = [{"name": "Delay 5 s or more", "hours": 1.2, "freezes": 28}, {"name": "RAM under pressure", "hours": 34.0, "freezes": 65},
+         {"name": "Mac hot", "hours": 0.0, "freezes": 0}, {"name": "Load above 400", "hours": 5.5, "freezes": 44},
+         {"name": "Swapping to disk", "hours": 0.1, "freezes": 3}, {"name": h.NO_CONDITION, "hours": 57.1, "freezes": 36}]
+card, items = p.freeze_card({"since": 0, "hours": 100.0, "unmatched": 0, "freezes": 120, "rows": rows7})
+R, O2, G2 = p.rgb(p.RED), p.rgb(p.ORANGE), p.rgb(p.GREEN)
+results += [check("freeze card: the count, the worst slow-down against calm, the rows, what is missing, what a freeze is", [line.split(" | ")[0] for line in untip(card)],
+                  ["T3 froze 120 times in 7 days", "Most often with delay 5 s or more: 37× as often as when calm", "| image=@freezes width=476 height=72",
+                   "Not long enough to judge: swapping to disk (6 min) · not seen: Mac hot", "A freeze: T3's server stuck for 2 s or more · bar: freezes per hour"]),
+            check("freeze card heading takes the worst row's colour", card[0].split("color=")[1].split()[0], p.RED),
+            check("freeze rows: worst first, calm among them by its rate; bar against the worst; how often, in words; 10× calm red, 3× orange",
+                  [(name, round(share, 3), label, colour) for name, share, label, colour in items],
+                  [("Delay 5 s or more", 1.0, "28 in 1.2 h · 1 every 3 min", R), ("Load above 400", 0.343, "44 in 5.5 h · 1 every 8 min", R),
+                   ("RAM under pressure", 0.082, "65 in 34 h · 1 every 31 min", O2), (h.NO_CONDITION, 0.027, "36 in 57 h · 1 every 1.6 h", G2)]),
+            check("no freezes: said in green, rows with their hours, empty bars", (lambda c: (untip(c[0][0]), [(n, s_, l) for n, s_, l, _ in c[1]]))(
+                      p.freeze_card({"since": 0, "hours": 50.0, "unmatched": 0, "freezes": 0, "rows": [{"name": "RAM under pressure", "hours": 11.6, "freezes": 0}, {"name": h.NO_CONDITION, "hours": 113.3, "freezes": 0}]})),
+                  ("T3 did not freeze in 7 days | color=%s size=13" % p.GREEN, [("Calm (none of these)", 0, "0 in 113 h"), ("RAM under pressure", 0, "0 in 12 h")])),
+            check("freezes only when calm, or only under a slow-down", [untip(p.freeze_card({"since": 0, "hours": 50.0, "unmatched": 0, "freezes": f, "rows": [
+                      {"name": "RAM under pressure", "hours": 10.0, "freezes": ram}, {"name": h.NO_CONDITION, "hours": 40.0, "freezes": calm}]})[0][1]).split(" | ")[0] for f, ram, calm in ((3, 0, 3), (2, 2, 0))],
+                  ["Most often when calm: no slow-down to blame", "Most often with RAM under pressure · never when calm"]),
+            check("hours in words", [p.fmt_hours(v) for v in (0.04, 0.5, 1.58, 9.96, 57.1)], ["2 min", "30 min", "1.6 h", "10 h", "57 h"])]
+drawn_rows = []
+class RowView:
+    width = 952
+    def fill(self, x0, y0, x1, y1, rgba): drawn_rows.append(("fill", x0, x1, rgba[:3]))
+    def text_width(self, text, font=None): return 10 * len(text)
+    def text(self, x, y, text, rgb, font=None, under=None): drawn_rows.append(("text", x, y, text))
+p.bars.rows(RowView(), [("RAM", 1.0, "2 in 21 h", (1, 2, 3)), ("Calm", 0.25, "4 in 134 h", (4, 5, 6))], {"height": 30}, True)
+results += [check("freeze rows drawn: name, track, bar by share, label; one row under the other",
+                  drawn_rows, [("text", 0, 3, "RAM"), ("fill", 60, 832, (58, 58, 60)), ("fill", 60, 832, (1, 2, 3)), ("text", 852, 3, "2 in 21 h"),
+                               ("text", 0, 39, "Calm"), ("fill", 60, 832, (58, 58, 60)), ("fill", 60, 253, (4, 5, 6)), ("text", 852, 39, "4 in 134 h")])]
+freezer = p.Monitor(write=[].append, power=False)
+freezer.report = {"computed_at": 1.0, "conditions": {"since": 0, "hours": 100.0, "unmatched": 0, "freezes": 120, "rows": rows7}}
+freezer.draw_freeze_card(True)
+first_image = freezer.freeze_image
+freezer.draw_freeze_card(True)
+results += [check("the worker draws the freeze card once per summary and appearance", (bool(first_image and first_image[0]), freezer.freeze_image is first_image, freezer.freeze_key), (True, True, (1.0, True))),
+            check("the submenu holds the card as one image, then the data folder", [line.split("=")[0] for line in p.timeline_lines(dict(freezer.report, timeline=tl), None, ("PNG", 500, 150))[-3:]],
+                  ["What makes T3 freeze · last 7 days | color", "--| image", "--Open data folder | href"]),
+            check("before the image: the card's text lines in the submenu", [line.split(" | ")[0] for line in p.timeline_lines(dict(freezer.report, timeline=tl), None, None) if line.startswith("--")][:2],
+                  ["--T3 froze 120 times in 7 days", "--Most often with delay 5 s or more: 37× as often as when calm"])]
 print("%d of %d passed" % (sum(results), len(results)))

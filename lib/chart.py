@@ -35,8 +35,6 @@ POWER_PEAK_ALPHA = 90                # the faint top of a power bar, up to the b
 POWER_STEPS = (10, 20, 30, 40, 60, 80, 100, 120, 150, 200, 250, 300, 400)   # W at the plot's top edge
 LABEL = (142, 142, 147)              # readable on both the light and the dark menu
 LABEL_GAP = 8                        # px kept clear between two axis labels
-BUTTON = {True: ((99, 99, 102), (58, 58, 60), (242, 242, 247)),     # edge, fill, text on the dark menu
-          False: ((174, 174, 178), (229, 229, 234), (29, 29, 31))}  # and on the light one
 
 
 def render(timeline, green_max, orange_max, delay_orange, delay_red, dark=True):
@@ -102,7 +100,6 @@ def draw(canvas, timeline, green_max, orange_max, delay_orange, delay_red, dark=
 
     if axis:
         _time_axis(canvas, start, end, x_of, left, right, bottom)
-    _open_larger(canvas, dark)
 
 
 def draw_power(canvas, timeline, dark=True):
@@ -179,16 +176,6 @@ def _time_axis(canvas, start, end, x_of, left, right, bottom):
         for t in midnights + [midnights[0] - 86400 if midnights else end]:
             if start < t + hours * 3600 < end:
                 label_at(x_of(t + hours * 3600), "%02d" % hours)
-
-
-def _open_larger(canvas, dark):
-    """A click on a chart opens it larger (the menu line's href): a button drawn top left says so."""
-    label, pad = "Open larger", 4 * SCALE
-    edge, fill, text = BUTTON[dark]
-    x0, x1, y1 = LEFT * SCALE, LEFT * SCALE + canvas.text_width(label) + 2 * pad, canvas.line_height + 2
-    canvas.fill(x0, 0, x1, y1, edge + (255,))
-    canvas.fill(x0 + 2, 2, x1 - 2, y1 - 2, fill + (255,))
-    canvas.text(x0 + pad, 1, label, text, under=fill)
 
 
 def _height_fraction(load, green_max, orange_max):
@@ -348,7 +335,8 @@ class View:
 
 
 def page(timeline, green_max, orange_max, delay_orange, delay_red):
-    """A self-contained HTML page of the timelines with a pointer readout (time, load, delay, freezes, watts)."""
+    """A self-contained HTML page of the timelines with a pointer readout (time, load, delay, freezes, watts).
+    A sideways swipe or a drag scrolls back through `timeline` (the summary's 7-day "page"), a pinch zooms."""
     data = {"firstMinute": timeline["first_minute"], "minutes": timeline["minutes"],
             "delays": timeline["minute_delays"], "end": timeline["end"],
             "power": timeline["minute_power"], "powerCounts": timeline["minute_power_counts"],
@@ -371,7 +359,8 @@ _PAGE = r"""<!doctype html>
   button.on, button:active { background: var(--btn); }
   button:disabled { opacity: .3; }
   #wrap { position: relative; margin: 0 6px; }
-  canvas { display: block; width: 100%; }
+  canvas { display: block; width: 100%; cursor: grab; }
+  #now { visibility: hidden; }
   #tip { position: absolute; top: 4px; pointer-events: none; background: var(--tip); border-radius: 7px; padding: 6px 9px; line-height: 1.45; white-space: nowrap; box-shadow: 0 2px 10px rgba(0,0,0,.3); display: none; }
   #tip b { font-size: 13px; }
   #tip .m { color: var(--muted); }
@@ -379,13 +368,13 @@ _PAGE = r"""<!doctype html>
 </style></head>
 <body>
 <header><span class="t">Load, power and T3 freezes</span>
-  <button id="older" title="Earlier">◀</button><button id="newer" title="Later">▶</button>
-  <span id="ranges"></span></header>
+  <button id="now" title="Back to the latest readings">Now</button><span id="ranges"></span></header>
 <div id="wrap"><canvas id="c"></canvas><div id="tip"></div></div>
-<footer><span id="hint">Move the pointer over a chart for the exact time, load, delay and watts</span><span id="asof"></span></footer>
+<footer><span id="hint"></span><span id="asof"></span></footer>
 <script>
 const D = __DATA__;
-const RANGES = [["48 h", 2880], ["24 h", 1440], ["6 h", 360], ["1 h", 60]];
+const RANGES = [["7 d", 10080], ["48 h", 2880], ["24 h", 1440], ["6 h", 360], ["1 h", 60]];
+const HINT = "Swipe sideways or drag to go back · pinch to zoom · point at a bar for its values";
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const GREEN = "#30d158", ORANGE = "#ff9f0a", RED = "#ff453a";
 const L = 36, R = 12, MARK = 18, TOP = 25, BOTTOM = 22, H = 243;   // MARK: bottom of the freeze markers
@@ -393,7 +382,8 @@ const PTOP = H + 26, PBOTTOM = PTOP + 110, HT = PBOTTOM + BOTTOM;   // the power
 const total = D.minutes.length;                       // minutes from firstMinute to now
 const canvas = document.getElementById("c"), ctx = canvas.getContext("2d"), tip = document.getElementById("tip");
 const params = new URLSearchParams(location.hash.slice(1));
-let span = +params.get("span") || 2880, winEnd = total, hover = null;
+let span = Math.min(+params.get("span") || 2880, total), winEnd = total, hover = null, pointerX = null, drag = null, moved = 0;
+if (params.has("end")) winEnd = +params.get("end") - D.firstMinute / 60;   // the window's right edge, in minutes since 1970
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const pad = n => String(n).padStart(2, "0");
 const at = minute => new Date((D.firstMinute + minute * 60) * 1000);
@@ -450,7 +440,7 @@ function draw() {
   ctx.setLineDash([]);
 
   // time axis under each chart: a step that fits the span, day names at midnight
-  const step = span > 1440 ? 360 : span > 360 ? 180 : span > 60 ? 60 : 10;
+  const step = span > 4320 ? 1440 : span > 1440 ? 360 : span > 360 ? 180 : span > 60 ? 60 : 10;
   ctx.textAlign = "center";
   for (const [top, base] of [[2, H - BOTTOM], [PTOP - 4, PBOTTOM]])
     for (let m = Math.ceil((g.base + g.winStart) / step) * step - g.base; m <= winEnd; m += step) {
@@ -518,27 +508,53 @@ function draw() {
     const tw = tip.offsetWidth; tip.style.left = Math.max(2, Math.min(g.width - tw - 2, x + 12 + tw > g.width ? x - tw - 12 : x + 12)) + "px";
   } else tip.style.display = "none";
 
-  document.getElementById("older").disabled = winEnd - span <= 0;
-  document.getElementById("newer").disabled = winEnd >= total;
+  const live = winEnd >= total - .5;
+  document.getElementById("now").style.visibility = live ? "hidden" : "visible";
+  document.getElementById("hint").textContent = live && span === 2880 ? HINT
+    : day(at(g.winStart)) + ", " + clock(at(g.winStart)) + " to " + day(at(winEnd)) + ", " + clock(at(winEnd));
 }
 
-function setSpan(minutes) { span = Math.min(minutes, total); winEnd = Math.max(span, Math.min(total, winEnd)); buttons(); draw(); }
+function clamp() { span = Math.max(30, Math.min(total, span)); winEnd = Math.max(span, Math.min(total, winEnd)); }
+function hoverAt(x) { const g = geometry(); hover = x === null ? null : g.winStart + (x - L) / g.plotW * span; }
+function setSpan(minutes) { span = minutes; clamp(); buttons(); hoverAt(pointerX); draw(); }
 function buttons() {
   const box = document.getElementById("ranges"); box.innerHTML = "";
   for (const [label, minutes] of RANGES) {
     const b = document.createElement("button"); b.textContent = label; b.className = minutes === span ? "on" : "";
-    b.onclick = () => { winEnd = total; setSpan(minutes); }; box.appendChild(b);
+    b.onclick = () => setSpan(minutes); box.appendChild(b);   // keeps the window's right edge
   }
 }
-document.getElementById("older").onclick = () => { winEnd = Math.max(span, winEnd - span / 2); draw(); };
-document.getElementById("newer").onclick = () => { winEnd = Math.min(total, winEnd + span / 2); draw(); };
-canvas.addEventListener("mousemove", e => { const g = geometry(); hover = g.winStart + (e.offsetX - L) / g.plotW * span; draw(); });
-canvas.addEventListener("mouseleave", () => { hover = null; draw(); });
+document.getElementById("now").onclick = () => { winEnd = total; draw(); };
+// A sideways swipe moves the window (fingers to the right: earlier), a pinch zooms around the pointer.
+// A plain mouse wheel scrolls too.
+canvas.addEventListener("wheel", e => {
+  e.preventDefault(); moved = Date.now();
+  const g = geometry();
+  if (e.ctrlKey) {
+    const anchor = g.winStart + (e.offsetX - L) / g.plotW * span, share = (anchor - g.winStart) / span;
+    span *= Math.exp(e.deltaY * .01); clamp(); winEnd = anchor + (1 - share) * span; clamp(); buttons();
+  } else {
+    winEnd += (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / g.plotW * span; clamp();
+  }
+  hoverAt(e.offsetX); draw();
+}, { passive: false });
+canvas.addEventListener("mousedown", e => { drag = { x: e.offsetX, end: winEnd }; });
+window.addEventListener("mouseup", () => { drag = null; });
+canvas.addEventListener("mousemove", e => {
+  pointerX = e.offsetX;
+  if (drag) { const g = geometry(); winEnd = drag.end - (e.offsetX - drag.x) / g.plotW * span; clamp(); moved = Date.now(); }
+  hoverAt(e.offsetX); draw();
+});
+canvas.addEventListener("mouseleave", () => { pointerX = null; hover = null; draw(); });
 window.addEventListener("resize", draw);
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
 document.getElementById("asof").textContent = "Readings up to " + clock(new Date(D.end * 1000));
-// A newer page is written every few minutes; pick it up when the pointer is elsewhere.
-setInterval(() => { if (hover === null) { location.hash = "span=" + span; location.reload(); } }, 60000);
+// A newer page is written every few minutes; pick it up when the pointer is elsewhere, keeping the window.
+setInterval(() => {
+  if (hover !== null || drag || Date.now() - moved < 10000) return;
+  location.hash = "span=" + Math.round(span) + (winEnd < total - .5 ? "&end=" + Math.round(D.firstMinute / 60 + winEnd) : "");
+  location.reload();
+}, 60000);
 setSpan(span);
 if (params.has("hover")) { const g = geometry(); hover = g.winStart + (+params.get("hover")) * span; draw(); }
 </script></body></html>

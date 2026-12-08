@@ -38,6 +38,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bars  # noqa: E402
 import chart  # noqa: E402
 import core_chart  # noqa: E402
 import cards  # noqa: E402
@@ -98,8 +99,8 @@ CHART_PAGE_SIZE = (640, 476)   # pt: wide enough for one bar per 5 minutes over 
 GREEN, YELLOW, ORANGE, RED = "#30d158", "#ffd60a", "#ff9f0a", "#ff453a"
 SEVERITY = [GREEN, YELLOW, ORANGE, RED]
 BLOCKS = "▁▂▃▄▅▆▇█"
-BAR_EIGHTHS = " ▏▎▍▌▋▊▉█"
-CONDITION_BAR_CHARS = 14
+SPLIT_H = 11             # pt: the charger card's split bar
+MAC_BLUE, BATTERY_GREY = (10, 132, 255), (142, 142, 147)   # the charger card's bar: the Mac, the battery alone
 CONDITION_MIN_HOURS = 0.25
 TEXT = "color=#1d1d1f,#f2f2f7"     # set explicitly: lines without an action render greyed out
 MUTED = "color=#6e6e73,#98989d"
@@ -117,64 +118,67 @@ HEAT_STATES = {0: ("nominal", GREEN, ""), 1: ("fair", GREEN, ""),
 # on what the figure is, then short bullets. macOS sizes a tooltip by its length and wraps longer lines,
 # so every line stays within TIP_LINE_MAX characters.
 TIP_LINE_MAX = 40
-FANS_TIP = """Fans: how fast the fans spin.
+FANS_TIP = """Fans: how hard the fans are working.
 
-• %: fastest fan against its top speed
-• Heat: macOS's own thermal state
-• Serious or critical: CPU slowed
+• %: the faster fan, of its top speed
+• rpm: each fan's speed right now
 • Green under 40% · red from 80%"""
-DELAY_TIP = """Delay: how late the Mac runs quick jobs.
-It is the lag you feel.
+DELAY_TIP = """Delay: how late the Mac runs small jobs.
+It is the lag you feel when you click
+or type.
 
-• The worst of the last 15 s
-• From a 1 s timer and a test program
+• The worst of the last 15 seconds
 • Green under 1 s · red from 5 s
-• At 5 s, T3 shows 'froze'"""
-CPU_TIP = """CPU load: tasks running or waiting
-for a core, over the last minute.
+• From 5 s, T3 says it froze"""
+CPU_TIP = """CPU load: tasks running or waiting for
+a core, averaged over the last minute.
 
-• %d cores: above %d, tasks wait
+• %d cores: above %d, tasks wait in line
 • Green to 150 · orange to 400 · red
-• Temp: hottest sensor; slows at 110 °C
-• Columns: each core's use"""
+• W: power the CPU draws right now
+• Columns: how busy each core is"""
 GPU_TIP = """GPU: how busy the graphics chip is.
 
-• One figure for all its cores
-• W: its power over the last 5 s
+• macOS gives one figure for all cores
+• W: power the GPU draws right now
 • Green under 70% · red from 90%"""
-TIMELINE_TIP = """Last 48 hours. Click for larger charts.
+TIMELINE_TIP = """Last 48 hours. Click for a larger chart
+you can scroll back %d days.
 
-• Load: highest per 20 min
-• Line above: a delay of 1 s or 5 s
-• ▼ T3 froze 5 s+ · tick: 2 to 5 s
-• Power: average watts per 20 min
-• Faint top: peak · gap: Mac asleep"""
-FREEZES_TIP = """How often T3 froze in the last 7 days
-under each slow-down, against calm."""
-CHARGER_TIP = """Charger: watts from the power adapter.
+• Bars: highest CPU load per 20 min
+• Line above bars: a delay of 1 s or 5 s
+• ▼ T3 froze 5 s+ · tick: froze 2 to 5 s
+• Power: watts used · faint: the peak""" % history.REPORT_DAYS
+FREEZES_TIP = """Which slow-down makes T3 freeze.
 
-• Mac uses: what runs the Mac
-• The rest charges the battery
-• Orange: the battery helps out"""
-BATTERY_TIP = """On battery.
+• Bar: freezes per hour while it lasted
+• Calm: none of the slow-downs
+• Longer bar than calm: that one hurts"""
+CHARGER_TIP = """Plugged in: where the power goes.
 
-• Mac uses: what the Mac draws now"""
+• Bar: each part's share of the watts
+• Orange: the charger is too weak, so
+  the battery makes up the rest"""
+BATTERY_TIP = """On battery: the Mac runs on its
+battery alone.
+
+• W: what the Mac draws right now"""
 RAM_TIP = """RAM pressure: how hard macOS works
-to free memory (as Activity Monitor).
+to find free memory.
 
 • Green normal · yellow · red critical
-• Swap: memory moved to the SSD
+• Swap: memory parked on the SSD
 • Steady swapping slows the Mac
-• Disk: menu bar < %d GB, red < %d GB""" % (DISK_SHOW_GB, DISK_RED_GB)
-HEAT_TIP = """Heat: macOS's own thermal state.
+• Disk: free space · menu bar < %d GB""" % DISK_SHOW_GB
+HEAT_TIP = """Heat: macOS's own heat level.
 
-• Nominal and fair are normal
-• Serious or critical: CPU slowed
-• No fans: it gets there sooner"""
-TOP_TIP = """Top CPU: programs using the most CPU.
+• Nominal or fair: normal
+• Serious or critical: CPU slowed down
+• No fans: this Mac slows itself to cool"""
+TOP_TIP = """Programs using the most CPU right now.
 
 • 100% = one core fully busy
-• ×9 = nine processes of that name
+• ×9 = nine processes with that name
 • Click to open Activity Monitor"""
 
 
@@ -630,26 +634,25 @@ def temp_line(celsius, heat):
     colours = [GREEN if percent < TEMP_ORANGE else ORANGE if percent < TEMP_RED else RED]
     if heat in HEAT_STATES:
         colours.append(HEAT_STATES[heat][1])
-    return "Temperature %d °C · %d%% of the %d °C throttle point | color=%s size=12" % (
-        round(celsius), percent, THROTTLE_C, max(colours, key=SEVERITY.index))
+    slowed = " · CPU slowed by heat" if heat in HEAT_STATES and heat >= 2 else ""
+    return "Temperature %d °C · %d%% of the %d °C throttle point%s | color=%s size=12" % (
+        round(celsius), percent, THROTTLE_C, slowed, max(colours, key=SEVERITY.index))
 
 
-def fan_line(fans, heat):
-    """The dropdown's first line on a Mac with fans: each fan's speed, the fastest one's share of its
-    highest speed, and the heat state. The worse of the two sets the colour. None on a Mac without fans."""
+def fan_line(fans):
+    """The dropdown's first line on a Mac with fans: the faster fan's share of its top speed, then each
+    fan's speed. The temperature line carries the heat. None on a Mac without fans."""
     if not fans:
         return None
     percent = round(max(rpm / top for rpm, top in fans) * 100)   # the colour follows the figure shown
     if all(rpm < FAN_OFF_RPM for rpm, _ in fans):
         text = "Fans off"
+    elif len(fans) == 1:
+        text = "Fan %d%% of top speed · %s rpm" % (percent, "{:,}".format(round(fans[0][0])))
     else:
-        text = "Fans %s rpm · %d%% of max speed" % (" · ".join("{:,}".format(round(rpm)) for rpm, _ in fans), percent)
-    colours = [fan_color(percent / 100)]
-    if heat in HEAT_STATES:
-        name, colour, effect = HEAT_STATES[heat]
-        text += " · heat %s%s" % (name, effect)
-        colours.append(colour)
-    return "%s | color=%s size=13" % (text, max(colours, key=SEVERITY.index))
+        text = "Fans %d%% of top speed · %s" % (percent, " · ".join(
+            "fan %d %s rpm" % (i, "{:,}".format(round(rpm))) for i, (rpm, _) in enumerate(fans, 1)))
+    return "%s | color=%s size=13" % (text, fan_color(percent / 100))
 
 
 def fmt_watts(watts):
@@ -674,14 +677,12 @@ def drawing_line(name, size, extra=""):
     return "| image=%s width=%d height=%d%s" % ((name,) + tuple(size) + (extra,))
 
 
-def core_lines(columns_size, busy, cpu_w, watts_size):
-    """Under the CPU load line: the CPU core columns, how many CPU cores are busy with
-    Apple's CPU watts, and the watts plot when there are watts. Nothing before the first reading."""
+def core_lines(columns_size, busy, watts_size):
+    """Under the CPU load line: the CPU core columns, how many CPU cores are busy, and the watts plot
+    when there are watts. Nothing before the first reading."""
     if not columns_size or busy is None:
         return []
     text = "%d of %d cores busy (over half the time)" % (cores.busy_count(busy), len(busy))
-    if cpu_w is not None:
-        text += " · CPU %s" % fmt_watts(cpu_w)
     return [drawing_line("@cores", columns_size), "%s | size=12 %s" % (text, TEXT)] + (
         [drawing_line("@watts", watts_size)] if watts_size else [])
 
@@ -765,14 +766,6 @@ def sparkline(samples, key, now, top):
     return "".join(" " if b is None else BLOCKS[min(7, round(b / top * 7))] for b in buckets)
 
 
-def bar(fraction, width):
-    """A horizontal bar `width` characters wide filled to `fraction`, in eighths of a character.
-    Anything above zero shows at least a sliver."""
-    eighths = min(width * 8, max(1 if fraction > 0 else 0, round(fraction * width * 8)))
-    full, rest = divmod(eighths, 8)
-    return ("█" * full + (BAR_EIGHTHS[rest] if rest else "")).ljust(width)
-
-
 def delay_lines(samples, now, delay, timer, probe):
     """Dropdown section for the delay: the figure behind the menu bar colour, and its last 10 minutes."""
     status = "on time" if delay < DELAY_ORANGE_S else "running late" if delay < DELAY_RED_S else "running very late"
@@ -787,61 +780,71 @@ def delay_lines(samples, now, delay, timer, probe):
     return lines
 
 
-def power_lines(samples, now, watts, battery, mac_w=None):
-    """Dropdown section for the charger: the watts in the menu bar, their last 10 minutes and the battery.
-    `mac_w` is what the whole Mac draws (mac_watts); without it, the battery's own figure gives it."""
-    if watts is None and battery is None:
-        return ["Charger unavailable | %s%s" % (MUTED, tip(CHARGER_TIP))]
-    battery = battery or {}
-    flow = battery.get("battery_w")
-    if watts is None or watts < CHARGER_MIN_W:
-        parts = ["On battery"]
-        if battery.get("percent") is not None:
-            parts.append("%d%%" % battery["percent"])
-        if mac_w is not None:
-            parts.append("Mac uses %s" % fmt_watts(mac_w))
-        elif flow is not None and flow < 0:
-            parts.append("Mac uses %s" % fmt_watts(-flow))
-        return ["%s | %s size=13%s" % (" · ".join(parts), TEXT, tip(BATTERY_TIP))]
+def power_flow(watts, battery, mac_w=None):
+    """Where the power goes, for the charger card: {"head", "colour", "tip", "segments", "sentence"}, or None
+    without any reading. `segments` are the split bar's (label, watts, rgb): what the charger feeds while
+    plugged in, what feeds the Mac when the battery helps or runs it alone.
 
-    percent = "" if battery.get("percent") is None else " · battery %d%%" % battery["percent"]
-    status, colour = charger_state(watts, flow)
-    readings = [s["w"] for s in samples if s.get("w") is not None]
-    peak = max(readings, default=watts)
-    rating = battery.get("rating")
-    top = max(rating or 0, peak) or 1
-    if mac_w is None and flow is not None:
-        mac_w = max(0.0, watts - flow)
-    mac_text = "" if mac_w is None else " · Mac uses %s" % fmt_watts(mac_w)
-    return [
-        "Charger %d W%s%s | color=%s size=13%s" % (round(watts), "" if status is None else " · " + status, percent, colour, tip(CHARGER_TIP)),
-        "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "w", now, top), colour),
-        "Last 10 min · full bar = %s · peak %d W%s | size=11 %s" % (
-            "%d W charger" % rating if rating and top == rating else "%d W (peak)" % round(peak),
-            round(peak), mac_text, MUTED),
-    ]
-
-
-def charger_state(watts, flow):
-    """(state words, colour) while plugged in, from the battery's own watts (`flow`, positive into it).
-
-    The battery's figure refreshes about once a minute but is steady. The SMC's charger and whole-Mac
-    watts move every second, yet their difference swung between -7 and +9 W in 5 s windows while the
-    battery took a steady 5.7 W (2026-12-06), so they cannot tell these states apart.
+    The battery's own watts (`battery_w`, positive into it) tell the states apart: it refreshes about once a
+    minute but is steady. The SMC's charger and whole-Mac watts move every second, yet their difference
+    swung between -7 and +9 W in 5 s windows while the battery took a steady 5.7 W (2026-12-06).
     """
+    if watts is None and battery is None:
+        return None
+    battery = battery or {}
+    flow, percent = battery.get("battery_w"), battery.get("percent")
+    level = "" if percent is None else " · %d%%" % percent
+
+    def labelled(parts):
+        return [("%s %s · %d%%" % (name, fmt_watts(value), share), value, colour)
+                for (name, value, colour), share in zip(parts, bars.shares([value for _, value, _ in parts])) if value > 0]
+
+    if watts is None or watts < CHARGER_MIN_W:
+        use = mac_w if mac_w is not None else -flow if flow is not None and flow < 0 else None
+        return {"head": "On battery" + level, "colour": None, "tip": BATTERY_TIP,
+                "segments": [] if use is None else labelled([("Battery", use, BATTERY_GREY)]),
+                "sentence": None if use is None else "Mac uses %s: all of it from the battery" % fmt_watts(use)}
     if flow is None:
-        return None, GREEN
-    if flow <= -PASS_THROUGH_W:                       # the Mac takes the charger's watts and the battery's
-        from_charger = min(95, max(5, 5 * round(20 * watts / (watts - flow))))
-        return "%d%% from charger, %d%% from battery" % (from_charger, 100 - from_charger), ORANGE
+        return {"head": "Plugged in · charger %s" % fmt_watts(watts), "colour": GREEN, "tip": CHARGER_TIP, "segments": [],
+                "sentence": "Waiting for the battery's reading to split it"}
+    if flow <= -PASS_THROUGH_W:                       # the charger cannot keep up: the battery adds the rest
+        return {"head": "Charger too weak · battery draining" + level, "colour": ORANGE, "tip": CHARGER_TIP,
+                "segments": labelled([("Charger", watts, rgb(GREEN)), ("Battery", -flow, rgb(ORANGE))]),
+                "sentence": "Mac uses %s: %s from the charger, %s from the battery" % (
+                    fmt_watts(watts - flow), fmt_watts(watts), fmt_watts(-flow))}
     if flow >= PASS_THROUGH_W:
-        return "charging the battery at %s" % fmt_watts(flow), GREEN
-    return "pass-through", GREEN                      # battery full, held, or topping up by a trickle
+        mac = max(0.0, watts - flow)
+        return {"head": "Charging" + ("" if percent is None else " · battery %d%%" % percent), "colour": GREEN, "tip": CHARGER_TIP,
+                "segments": labelled([("Mac", mac, MAC_BLUE), ("Battery", flow, rgb(GREEN))]),
+                "sentence": "Charger gives %s: %s run the Mac, %s charge the battery" % (fmt_watts(watts), fmt_watts(mac), fmt_watts(flow))
+                if mac > 0 else "Charger gives %s: all of it charges the battery" % fmt_watts(watts)}
+    full = battery.get("full") or (percent is not None and percent >= 100)
+    return {"head": "Plugged in · battery full 100%" if full else "Plugged in · not charging" + ("" if percent is None else " · battery %d%%" % percent),
+            "colour": GREEN, "tip": CHARGER_TIP, "segments": labelled([("Mac", watts, MAC_BLUE)]),
+            "sentence": "Charger gives %s: all of it runs the Mac" % fmt_watts(watts)}
 
 
-def timeline_lines(report, watts_now=None):
+def power_lines(watts, battery, mac_w=None):
+    """The charger card: the state, the split bar (the drawing "@split", from power_flow) and one sentence."""
+    flow = power_flow(watts, battery, mac_w)
+    if flow is None:
+        return ["Charger unavailable | %s%s" % (MUTED, tip(CHARGER_TIP))]
+    colour = TEXT if flow["colour"] is None else "color=%s" % flow["colour"]
+    lines = ["%s | %s size=13%s" % (flow["head"], colour, tip(flow["tip"]))]
+    if flow["segments"]:
+        lines.append(drawing_line("@split", (cards.WIDTH - 2 * cards.PAD_X, SPLIT_H)))
+    if flow["sentence"]:
+        lines.append("%s | size=11 %s" % (flow["sentence"], TEXT))
+    return lines
+
+
+def rgb(colour):
+    return tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def timeline_lines(report, watts_now=None, freeze_image=None):
     """The last 48 hours as charts (load by band, delay, each T3 freeze; under it the whole Mac's watts),
-    then a submenu of when T3 freezes.
+    then a submenu of what makes T3 freeze (freeze_card, drawn by the worker as `freeze_image`).
 
     The charts sit in the dropdown itself, not in a submenu, so that they are visible at once. With the
     watts they share one card and one time axis, and the legend is in the tooltip, so that the dropdown
@@ -862,8 +865,8 @@ def timeline_lines(report, watts_now=None):
         caption = "Last 48 hours · T3 did not freeze"
     lines = [
         "%s | size=13 %s%s" % (caption, TEXT, tip(TIMELINE_TIP)),
-        # A menu cannot react to where the pointer is on an image, so a click on the chart's card (the chart
-        # carries an "Open larger" label) opens the readout in a web view.
+        # A menu cannot react to where the pointer is on an image, so a click on the chart's card opens the
+        # larger charts, with a pointer readout, in a web view.
     ]
     power = power_use_lines(timeline, watts_now)
     if power:
@@ -873,9 +876,14 @@ def timeline_lines(report, watts_now=None):
                   "Bars: highest load per %d min · line above them: delay of %d s or more · ▼ T3 froze %d s or more | size=11 %s" % (
                       timeline["bucket_s"] // 60, DELAY_ORANGE_S, chart.NOTICE_S, MUTED)]
 
-    lines.append("When T3 freezes · last 7 days | %s%s" % (TEXT, tip(FREEZES_TIP)))
+    lines.append("What makes T3 freeze · last %d days | %s%s" % (history.REPORT_DAYS, TEXT, tip(FREEZES_TIP)))
     conditions = report["conditions"]
-    lines += ["--" + line for line in (condition_lines(conditions) if conditions else ["Collecting data… | size=12 %s" % TEXT])]
+    if not conditions:
+        lines.append("--Collecting data… | size=12 %s" % TEXT)
+    elif freeze_image:
+        lines.append("--| image=%s width=%d height=%d%s" % (freeze_image + (tip(FREEZES_TIP),)))
+    else:
+        lines += ["--" + line for line in freeze_card(conditions)[0] if not line.startswith("| image=")]
     lines.append("--Open data folder | href=file://%s/" % history.DATA_DIR.replace(" ", "%20"))
     return lines
 
@@ -903,55 +911,67 @@ def power_use_lines(timeline, watts_now):
     return ["%s | size=12 %s" % (" · ".join(parts), TEXT), drawing_line("@power", (chart.WIDTH, chart.POWER_HEIGHT))]
 
 
-def condition_lines(conditions):
-    """How often T3 froze while each slow-down condition held, worst first, against the calm rate.
+def freeze_card(conditions):
+    """The card in the "What makes T3 freeze" submenu: (lines for cards.render, rows for bars.rows).
 
-    A row needs CONDITION_MIN_HOURS of data before it gets a rate: a single freeze in a few minutes
-    would otherwise top the table.
+    One row per slow-down with enough time behind it (CONDITION_MIN_HOURS), worst first: a single freeze
+    in a few minutes would otherwise top the list. Its bar is the freezes per hour while it lasted, its
+    colour how that compares with calm time.
     """
     rows = [dict(row, rate=row["freezes"] / row["hours"] if row["hours"] >= CONDITION_MIN_HOURS else None)
             for row in conditions["rows"]]
     calm_row = next((row for row in rows if row["name"] == history.NO_CONDITION), None)
     calm = calm_row["rate"] if calm_row else None
-    rated = sorted((row for row in rows if row["rate"] is not None and row is not calm_row),
-                   key=lambda row: row["rate"], reverse=True)
-    unrated = sorted((row for row in rows if row["rate"] is None), key=lambda row: row["hours"], reverse=True)
-    top = max([row["rate"] for row in rated] + [calm or 0]) or 1
-
-    def times_calm(rate):
-        if not calm:
-            return None
-        ratio = rate / calm
-        return "%.1f×" % ratio if ratio < 9.95 else "%d×" % round(ratio)
+    rated = sorted((row for row in rows if row["rate"] is not None), key=lambda row: (-row["rate"], -row["hours"]))
+    top = max([row["rate"] for row in rated], default=0)
 
     def colour(row):
         if row is calm_row:
             return GREEN
-        ratio = row["rate"] / calm if calm else None
-        if ratio is not None:
+        if calm:
+            ratio = row["rate"] / calm
             return RED if ratio >= 10 else ORANGE if ratio >= 3 else GREEN
         return RED if row["rate"] >= 10 else ORANGE if row["rate"] >= 2 else GREEN
 
-    table = "font=Menlo size=12 trim=false"   # one font and size for the header and every row, so columns line up
-    lines = []
-    if rated and rated[0]["rate"] > 0:
-        worst = rated[0]
-        lines.append("Most freezes: %s · %s an hour%s | size=13 %s" % (
-            worst["name"], fmt_load(worst["rate"]),
-            " · %s the calm rate" % times_calm(worst["rate"]) if calm else "", TEXT))
-    lines.append("%-21s%-20s%7s%8s | %s %s" % ("While…", "T3 freezes per hour", "× calm", "Hours", table, MUTED))
-    for row in rated + ([calm_row] if calm_row and calm_row["rate"] is not None else []):
-        lines.append("%-21s%s %5.1f%7s%8.1f | %s color=%s" % (
-            row["name"], bar(row["rate"] / top, CONDITION_BAR_CHARS), row["rate"],
-            "–" if row is calm_row else times_calm(row["rate"]) or "", row["hours"], table, colour(row)))
-    for row in unrated:
-        reason = "too little data (%d min)" % round(row["hours"] * 60) if row["hours"] * 60 >= 0.5 else "has not happened"
-        lines.append("%-21s%-35s | %s %s" % (row["name"], reason, table, MUTED))
-    lines.append("× calm: how many times more often than with none of these · Hours: time spent in it | size=11 %s" % MUTED)
-    lines.append("Since %s · %.0f h recorded · a moment can count in several rows | size=11 %s" % (
-        time.strftime("%a %d %b %H:%M", time.localtime(conditions["since"])), conditions["hours"], MUTED))
-    lines.append("A freeze = T3's server blocked for 2 s or more | size=11 %s" % MUTED)
-    return lines
+    def label(row):
+        if not row["freezes"]:
+            return "0 in %s" % fmt_hours(row["hours"])
+        return "%d in %s · 1 every %s" % (row["freezes"], fmt_hours(row["hours"]), fmt_hours(row["hours"] / row["freezes"]))
+
+    days, total = history.REPORT_DAYS, conditions.get("freezes", sum(row["freezes"] for row in rows))
+    worst = rated[0] if rated and rated[0]["rate"] > 0 else None
+    if total:
+        lines = ["T3 froze %d time%s in %d days | color=%s size=13%s" % (
+            total, "" if total == 1 else "s", days, colour(worst) if worst else GREEN, tip(FREEZES_TIP))]
+        if worst is calm_row:
+            lines.append("Most often when calm: no slow-down to blame | size=12 %s" % TEXT)
+        elif worst and calm:
+            ratio = worst["rate"] / calm
+            lines.append("Most often with %s: %s as often as when calm | size=12 %s" % (
+                lower(worst["name"]), "%.1f×" % ratio if ratio < 9.95 else "%d×" % round(ratio), TEXT))
+        elif worst:
+            lines.append("Most often with %s · never when calm | size=12 %s" % (lower(worst["name"]), TEXT))
+    else:
+        lines = ["T3 did not freeze in %d days | color=%s size=13%s" % (days, GREEN, tip(FREEZES_TIP))]
+    if rated:
+        lines.append(drawing_line("@freezes", (cards.WIDTH - 2 * cards.PAD_X, bars.rows_height(rated))))
+    short = ["%s (%s)" % (lower(row["name"]), fmt_hours(row["hours"])) for row in rows if row["rate"] is None and row["hours"] * 60 >= 0.5]
+    unseen = [lower(row["name"]) for row in rows if row["rate"] is None and row["hours"] * 60 < 0.5]
+    notes = (["not long enough to judge: " + ", ".join(short)] if short else []) + (["not seen: " + ", ".join(unseen)] if unseen else [])
+    if notes:
+        text = " · ".join(notes)
+        lines.append("%s | size=11 %s" % (text[0].upper() + text[1:], MUTED))
+    lines.append("A freeze: T3's server stuck for 2 s or more · bar: freezes per hour | size=11 %s" % MUTED)
+    return lines, [(row["name"], row["rate"] / top if top else 0, label(row), rgb(colour(row))) for row in rated]
+
+
+def fmt_hours(hours):
+    return "%d min" % round(hours * 60) if hours < 1 else "%.1f h" % hours if hours < 9.95 else "%d h" % round(hours)
+
+
+def lower(name):
+    """A row's name inside a sentence: "Delay 1 to 5 s" becomes "delay 1 to 5 s"; RAM and Mac keep their capitals."""
+    return name if name.startswith(("RAM", "Mac")) else name[0].lower() + name[1:]
 
 
 # ---------- the monitor ----------
@@ -1009,6 +1029,8 @@ class Monitor:
         self.core_ticks = None
         self.core_busy = None                              # busy percent per logical CPU
         self.card_body = None                              # the dropdown drawn as cards, newest first
+        self.freeze_image = None                           # the freeze card as (base64 PNG, width, height)
+        self.freeze_key = None                             # (summary time, dark) it was drawn for
         self.card_version = 0                              # counts card_body's redraws
         self.processes = []
         self.report = None
@@ -1110,14 +1132,33 @@ class Monitor:
 
     def draw_cards(self, now, now_up, dark):
         """Draw the dropdown as cards (cards.py) for the main loop to send. Runs in the worker."""
+        self.draw_freeze_card(dark)
         drawn = cards.assemble(self.body_lines(now, now_up), self.drawers(now), dark)
         if drawn is not None:
             self.card_body = "\n".join(drawn) + "\n"
             self.card_version += 1
 
+    def draw_freeze_card(self, dark):
+        """Draw the freeze card when the summary or the appearance changed. Runs in the worker."""
+        report, atlas = self.report, pill.load_atlas()
+        if not report or "error" in report or not report.get("conditions") or atlas is None:
+            return
+        key = (report["computed_at"], dark)
+        if key == self.freeze_key:
+            return
+        lines, rows = freeze_card(report["conditions"])
+        self.freeze_image = cards.render(lines, {"@freezes": ((1,), lambda view, dark: bars.rows(view, rows, atlas["note"], dark))}, dark, atlas)
+        self.freeze_key = key
+
     def drawers(self, now):
         """{name: (key, draw(view, dark))} for the drawings in the cards; a key changes when the drawing does."""
         drawers = {}
+        if self.power and self.samples:
+            latest = self.samples[-1]
+            flow = power_flow(latest.get("w"), self.battery, latest.get("mw"))
+            if flow and flow["segments"]:
+                segments = flow["segments"]
+                drawers["@split"] = (tuple(segments), lambda view, dark: bars.split(view, segments))
         disk = self.disk_text()
         if disk:
             rgb = tuple(int(disk[1][i:i + 2], 16) for i in (1, 3, 5))
@@ -1178,7 +1219,7 @@ class Monitor:
         lines = []
 
         # Fans and heat, on a Mac that has fans: one line at the top
-        fans = fan_line(self.fans, self.heat)
+        fans = fan_line(self.fans)
         if fans:
             lines += [fans + tip(FANS_TIP), "---"]
 
@@ -1193,8 +1234,10 @@ class Monitor:
         peak = max(s["load"] for s in samples)
         top = max(self.cores, peak)
         colour = load_color(load1)
-        lines.append("CPU load %s · %.1f× cores · ≈%d waiting | color=%s size=13%s" % (
-            fmt_load(load1), load1 / self.cores, max(0, round(load1 - self.cores)), colour, tip(CPU_TIP % (self.cores, self.cores))))
+        cpu_w = latest.get("cw")
+        lines.append("CPU load %s · %.1f× cores · ≈%d waiting%s | color=%s size=13%s" % (
+            fmt_load(load1), load1 / self.cores, max(0, round(load1 - self.cores)), "" if cpu_w is None else " · " + fmt_watts(cpu_w),
+            colour, tip(CPU_TIP % (self.cores, self.cores))))
         temp = temp_line(self.temp, self.heat)
         if temp:
             lines.append(temp)
@@ -1202,7 +1245,7 @@ class Monitor:
         groups = self.core_column_groups()
         columns = core_chart.columns_size(groups, atlas["small"]) if groups and atlas else None
         has_watts = any(s.get("cw") is not None or s.get("gw") is not None for s in samples)
-        lines += core_lines(columns, self.core_busy, latest.get("cw"), core_chart.watts_size(atlas["small"]) if atlas and has_watts else None)
+        lines += core_lines(columns, self.core_busy, core_chart.watts_size(atlas["small"]) if atlas and has_watts else None)
         lines += [
             "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "load", now, top), colour),
             "Last 10 min · full bar = %s · 5/15 min %s · %s%s | size=11 %s" % (
@@ -1228,12 +1271,12 @@ class Monitor:
             lines.append("Last 10 min · full bar = 100%% · peak %d%% · macOS reports the GPU as one figure | size=11 %s" % (max(readings), MUTED))
 
         lines.append("---")
-        lines += timeline_lines(self.report, latest.get("mw"))
+        lines += timeline_lines(self.report, latest.get("mw"), self.freeze_image)
 
         # Charger: the watts after the load in the menu bar
         if self.power:
             lines.append("---")
-            lines += power_lines(samples, now, latest.get("w"), self.battery, latest.get("mw"))
+            lines += power_lines(latest.get("w"), self.battery, latest.get("mw"))
 
         # RAM
         lines.append("---")
@@ -1370,7 +1413,7 @@ class Monitor:
                     except Exception as error:  # noqa: BLE001 - history is a nice-to-have
                         report = {"error": str(error)}
                     if "error" not in report and (not self.report or self.report.get("computed_at") != report["computed_at"]):
-                        save_text(CHART_PAGE, chart.page(report["timeline"], LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S))
+                        save_text(CHART_PAGE, chart.page(report.get("page") or report["timeline"], LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S))
                     self.report = report
                 if every("persist", PERSIST_S, now_up):
                     save_text(STATE_FILE, json.dumps({"boot": boot_id(), "samples": self.samples}, separators=(",", ":")))
