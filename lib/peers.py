@@ -41,6 +41,8 @@ CHART_POLL_S = 60         # fetch the shown Mac's chart page at most this often
 TIMEOUT_S = 3
 HANDLER_TIMEOUT_S = 5
 THIS_MAC = "this"         # the selection key of this Mac's own dropdown
+BACK_CLICK = "href=peers:back"   # in a drawing for another Mac: where that Mac puts its own click back to itself
+SWITCH_STYLES = ("card", "row")  # the switch beside the delay card's heading, or a row at the top
 CHART_HREF = re.compile(r"href=file://\S*/chart\.html")
 COMMAND = re.compile(r"\b(bash|shell)=")
 STREAM_SEPARATOR = "~~~"  # SwiftBar's end of one menu in the stream: never let a peer's text end ours
@@ -57,8 +59,12 @@ def load_config(path=None):
                  for peer in config.get("peers", [])]
         if not peers or not config["token"]:
             return None
+        switch = config.get("switch", SWITCH_STYLES[0])
+        if switch not in SWITCH_STYLES:
+            return None
         return {"name": str(config["name"]), "address": str(ipaddress.ip_address(config["address"])),
-                "port": int(config.get("port", DEFAULT_PORT)), "token": str(config["token"]), "peers": peers}
+                "port": int(config.get("port", DEFAULT_PORT)), "token": str(config["token"]), "peers": peers,
+                "switch": switch}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -75,11 +81,18 @@ def select_file(key):
     return os.path.join(SELECT_DIR, "show-%s" % key)
 
 
+def click(key):
+    """The SwiftBar click that shows a Mac: it touches that Mac's selection file (Viewer.selected)."""
+    return "bash=/usr/bin/touch param1=%s terminal=false" % select_file(key)
+
+
 def for_viewer(body, peer_chart):
     """A peer's dropdown as this Mac shows it: a click on its chart opens the copy of its chart page here,
-    and no line of it can run a command here or end the menu early."""
+    its switch's click comes back to this Mac, and no other line of it can run a command here or end the
+    menu early."""
     lines = [line for line in body.split("\n") if not COMMAND.search(line) and line.strip() != STREAM_SEPARATOR]
-    return CHART_HREF.sub("href=file://" + peer_chart.replace(" ", "%20"), "\n".join(lines))
+    body = CHART_HREF.sub("href=file://" + peer_chart.replace(" ", "%20"), "\n".join(lines))
+    return body.replace(BACK_CLICK, click(THIS_MAC))
 
 
 # ----- the answering side -----
@@ -87,8 +100,8 @@ def for_viewer(body, peer_chart):
 class Server:
     """Answers the other Macs on this Mac's Tailscale address. `dropdown()` returns (this Mac's dropdown as
     last drawn for a viewer, its summary time), or None before the first drawing. `asks` counts the asks:
-    the monitor draws again when it changes, in `dark`, the appearance last asked for. `chart_path` is its
-    chart page."""
+    the monitor draws again when it changes, in `dark`, the appearance last asked for, with a switch back
+    to `asker`. `chart_path` is its chart page."""
 
     def __init__(self, config, dropdown, chart_path, allow_any_address=False):
         self.config = config
@@ -96,8 +109,10 @@ class Server:
         self.chart_path = chart_path
         self.allowed = {peer["address"] for peer in config["peers"]}
         self.allow_any_address = allow_any_address   # for the tests, on 127.0.0.1
+        self.names = {peer["address"]: peer["name"] for peer in config["peers"]}
         self.asks = 0
         self.dark = True
+        self.asker = None                            # the name of the Mac that asked last
         self.httpd = None
 
     def bind(self):
@@ -134,6 +149,7 @@ class Server:
                 url = urllib.parse.urlsplit(self.path)
                 if url.path == "/dropdown":
                     server.dark = urllib.parse.parse_qs(url.query).get("dark", ["1"])[0] != "0"
+                    server.asker = server.names.get(self.client_address[0])
                     server.asks += 1
                     drawn = server.dropdown()
                     if drawn is None:

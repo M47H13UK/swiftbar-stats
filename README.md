@@ -23,7 +23,7 @@ The repo must live at that path. If SwiftBar already made the folder, move it as
 
 ## See another Mac's stats
 
-With [Tailscale](https://tailscale.com) on each Mac, a row at the top of the dropdown shows another Mac's dropdown instead of this one's, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's.
+With [Tailscale](https://tailscale.com) on each Mac, the dropdown can show another Mac's dropdown instead of this one's, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's. The switch sits beside the delay card's heading ("Show MacBook Pro", the whole card is its button), or with `"switch": "row"` in `data/peers.json`, in a row at the top; with more than one other Mac, always a row with a submenu.
 
 ```sh
 bin/remote-setup                    # the first Mac: prints a token

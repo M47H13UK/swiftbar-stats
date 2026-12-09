@@ -588,7 +588,8 @@ def write_config(data):
     with open(peers.CONFIG_FILE, "w") as f: json.dump(data, f)
     return peers.load_config()
 good = {"name": "MacBook Pro", "address": "100.64.0.1", "token": "t0ken", "peers": [{"name": "MacBook Air", "address": "100.64.0.2"}]}
-results += [check("settings: read with the default port", write_config(good), dict(good, port=peers.DEFAULT_PORT)),
+results += [check("settings: read with the default port and the switch in the delay card", write_config(good), dict(good, port=peers.DEFAULT_PORT, switch="card")),
+            check("settings: an unknown switch style is unusable", write_config(dict(good, switch="menu")), None),
             check("settings: without a token, a peer, or with a bad address, the monitor runs as before",
                   [write_config(dict(good, token="")), write_config(dict(good, peers=[])), write_config(dict(good, address="not an address"))], [None] * 3),
             check("settings: no file, nothing", (os.remove(peers.CONFIG_FILE), peers.load_config())[1], None)]
@@ -631,7 +632,7 @@ server.httpd.shutdown()
 def touch_at(key, when):
     open(peers.select_file(key), "a").close()
     os.utime(peers.select_file(key), (when, when))
-two = dict(good, port=1, peers=[{"name": "MacBook Air", "address": "100.64.0.2"}, {"name": "Mac mini", "address": "100.64.0.3"}])
+two = dict(good, port=1, switch="row", peers=[{"name": "MacBook Air", "address": "100.64.0.2"}, {"name": "Mac mini", "address": "100.64.0.3"}])
 picker = peers.Viewer(two, lambda: True, lambda: True, 5)
 picked = [picker.selected()]
 touch_at("1", 1000); picked.append(picker.selected()["name"])
@@ -646,7 +647,7 @@ def fake_fetch(peer, path):
     if fail[0]: raise OSError("no route")
     if path == "/chart": return b"<p>air chart</p>"
     return json.dumps({"name": "MacBook Air", "body": "| image=X href=file:///Users/someone/Library/Application%20Support/SwiftBar/data/pressure/chart.html webview=true\n", "chart_at": 7.0}).encode()
-one = dict(good, port=1)
+one = dict(good, port=1, switch="row")
 viewer = peers.Viewer(one, lambda: opened[0], lambda: False, 5, clock=lambda: clock[0], fetch=fake_fetch)
 for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
 viewer.step()
@@ -719,4 +720,28 @@ results += [check("the dropdown: the switch row, then this Mac's", own_view.spli
             check("then the Air's while it is shown", air_view.split("\n")[1:], ["AIR", ""]),
             check("before the Air's first answer", shower.dropdown().split("\n")[1].split(" | ")[0], "Waiting for MacBook Air…"),
             check("without settings: no switch row", p.Monitor(write=[].append, power=False).viewer, None)]
+
+# ---- the switch beside the delay card's heading (the card style)
+in_card = dict(good, port=1, switch="card")
+carder = p.Monitor(write=[].append, power=False, peer_config=in_card)
+carder.body = "OWN\n"
+card_views = [carder.dropdown()]
+carder.viewer.shown, carder.viewer.body = in_card["peers"][0], "AIR\n"
+card_views.append(carder.dropdown())
+carder.viewer.failing_since = when
+card_views.append(carder.dropdown().split("\n")[0].split(" | ")[0])
+carder.viewer.body, carder.viewer.failing_since = None, None
+card_views.append(carder.dropdown().split("\n")[0].split(" | ")[0])
+results += [check("card style: the switch is in this Mac's delay card", carder.own_switch(), ("Show MacBook Air", peers.click("0"))),
+            check("card style: no row on this Mac's dropdown nor on the Air's while it answers; a row when it stops, or before its first",
+                  card_views, ["OWN\n", "AIR\n", "Showing MacBook Air · no answer since 22:05 · back to MacBook Pro ⇄", "Showing MacBook Air · back to MacBook Pro ⇄"]),
+            check("row style: no switch in the card", p.Monitor(write=[].append, power=False, peer_config=one).own_switch(), None)]
+carder.server.asker = "MacBook Air"
+drawn_card = cards.assemble(["Delay 0.0 s · on time | size=13"] + p.switch_beside("Show MacBook Air", peers.click("0")) + ["▁▂▃ | font=Menlo size=12 trim=false"],
+                            carder.drawers(0, ("Show MacBook Air", peers.click("0"))), True)
+results += [check("drawn for the Air: a switch back to the Air, its click left for the Air to fill", carder.peer_switch(), ("Back to MacBook Air", peers.BACK_CLICK)),
+            check("the switch beside the heading makes the whole delay card its button", (len(drawn_card), drawn_card[0].split(" width=")[1].split(" ", 2)[2]),
+                  (1, "bash=/usr/bin/touch param1=%s terminal=false" % peers.select_file("0"))),
+            check("the Mac shown fills the switch's click with its own way back", peers.for_viewer("| image=X %s" % peers.BACK_CLICK, "/c/chart.html"),
+                  "| image=X " + peers.click("this"))]
 print("%d of %d passed" % (sum(results), len(results)))
