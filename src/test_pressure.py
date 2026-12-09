@@ -622,7 +622,9 @@ results += [check("a wrong token gets nothing, and asks for no drawing", (ask("/
             check("before the first drawing: try again later; the ask counted, so the monitor draws", (status_before, asks_before), (503, 1)),
             check("the right token gets the dropdown, its summary time and the Mac's name",
                   (status, json.loads(answer)), (200, {"name": "MacBook Pro", "body": "| image=PNG width=500 height=90\n", "chart_at": 42.0})),
-            check("the asker's appearance is kept for the next drawing", server.dark, False),
+            check("the asker's appearance is kept for the next drawing; no style asked: the card", (server.dark, server.switch), (False, "card")),
+            check("the asker's switch style is kept; an unknown one is the card", [(ask("/dropdown?switch=row")[0], server.switch), (ask("/dropdown?switch=x")[0], server.switch)],
+                  [(200, "row"), (200, "card")]),
             check("the chart page", ask("/chart"), (200, b"<p>chart</p>")),
             check("anything else: not found", ask("/other")[0], 404)]
 stranger = peers.Server(dict(local, peers=[{"name": "Other", "address": "100.64.0.9"}]), lambda: drawn[0], chart_page, allow_any_address=True)
@@ -663,7 +665,7 @@ air_chart = peers.chart_file("MacBook Air")
 results += [check("while this Mac's own dropdown is shown, nothing is asked", asked_while_own, []),
             check("the Air still drawing its first dropdown is no failure", first_answer_wait, (None, None)),
             check("showing the Air: asked again a second later, in the appearance here, then its chart page", calls,
-                  [("MacBook Air", "/dropdown?dark=0")] * 2 + [("MacBook Air", "/chart")]),
+                  [("MacBook Air", "/dropdown?dark=0&switch=row")] * 2 + [("MacBook Air", "/chart")]),
             check("its chart's click opens the copy here", viewer.body, "| image=X href=file://%s webview=true\n" % air_chart.replace(" ", "%20")),
             check("the copy of its chart page", open(air_chart).read(), "<p>air chart</p>")]
 del calls[:]
@@ -680,9 +682,9 @@ closed_calls = len(calls)
 del calls[:]
 opened[0] = True
 clock[0] += 1; viewer.step()
-results += [check("dropdown open: asked again after 5 s, the same chart page not fetched again", asked_open, [("MacBook Air", "/dropdown?dark=0")]),
+results += [check("dropdown open: asked again after 5 s, the same chart page not fetched again", asked_open, [("MacBook Air", "/dropdown?dark=0&switch=row")]),
             check("dropdown closed: asked every 30 s", (asked_closed_early, closed_calls), ([], 1)),
-            check("asked at once when the dropdown opens", calls, [("MacBook Air", "/dropdown?dark=0")])]
+            check("asked at once when the dropdown opens", calls, [("MacBook Air", "/dropdown?dark=0&switch=row")])]
 opened[0] = False
 fail[0] = True
 clock[0] += 31; viewer.step()
@@ -736,10 +738,13 @@ results += [check("card style: the switch is in this Mac's delay card", carder.o
             check("card style: no row on this Mac's dropdown nor on the Air's while it answers; a row when it stops, or before its first",
                   card_views, ["OWN\n", "AIR\n", "Showing MacBook Air · no answer since 22:05 · back to MacBook Pro ⇄", "Showing MacBook Air · back to MacBook Pro ⇄"]),
             check("row style: no switch in the card", p.Monitor(write=[].append, power=False, peer_config=one).own_switch(), None)]
-carder.server.asker = "MacBook Air"
+carder.server.asker, carder.server.switch = "MacBook Air", "row"
+row_asker = carder.peer_switch()
+carder.server.switch = "card"
 drawn_card = cards.assemble(["Delay 0.0 s · on time | size=13"] + p.switch_beside("Show MacBook Air", peers.click("0")) + ["▁▂▃ | font=Menlo size=12 trim=false"],
                             carder.drawers(0, ("Show MacBook Air", peers.click("0"))), True)
 results += [check("drawn for the Air: a switch back to the Air, its click left for the Air to fill", carder.peer_switch(), ("Back to MacBook Air", peers.BACK_CLICK)),
+            check("drawn for a Mac that uses the row: no switch in the card", row_asker, None),
             check("the switch beside the heading makes the whole delay card its button", (len(drawn_card), drawn_card[0].split(" width=")[1].split(" ", 2)[2]),
                   (1, "bash=/usr/bin/touch param1=%s terminal=false" % peers.select_file("0"))),
             check("the Mac shown fills the switch's click with its own way back", peers.for_viewer("| image=X %s" % peers.BACK_CLICK, "/c/chart.html"),

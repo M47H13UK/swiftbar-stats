@@ -1,7 +1,8 @@
 """The other Macs' dropdowns, over Tailscale.
 
 Each Mac's monitor answers on its own Tailscale address (100.x.y.z), never on the Wi-Fi:
-  GET /dropdown?dark=1   its dropdown as last drawn for a viewer, in the asker's appearance
+  GET /dropdown?dark=1&switch=card   its dropdown as last drawn for a viewer, in the asker's appearance
+                                     and with the asker's switch style
   GET /chart             its larger 48-hour chart page
 A request is answered only when it comes from a Mac in the settings and carries the shared token.
 Each ask makes the answering Mac draw its dropdown again for the next one, at most every few seconds,
@@ -101,7 +102,7 @@ class Server:
     """Answers the other Macs on this Mac's Tailscale address. `dropdown()` returns (this Mac's dropdown as
     last drawn for a viewer, its summary time), or None before the first drawing. `asks` counts the asks:
     the monitor draws again when it changes, in `dark`, the appearance last asked for, with a switch back
-    to `asker`. `chart_path` is its chart page."""
+    to `asker` in its delay card when its `switch` style is "card". `chart_path` is its chart page."""
 
     def __init__(self, config, dropdown, chart_path, allow_any_address=False):
         self.config = config
@@ -112,6 +113,7 @@ class Server:
         self.names = {peer["address"]: peer["name"] for peer in config["peers"]}
         self.asks = 0
         self.dark = True
+        self.switch = SWITCH_STYLES[0]               # the switch style of the Mac that asked last
         self.asker = None                            # the name of the Mac that asked last
         self.httpd = None
 
@@ -148,7 +150,10 @@ class Server:
                     return self.reply(403)
                 url = urllib.parse.urlsplit(self.path)
                 if url.path == "/dropdown":
-                    server.dark = urllib.parse.parse_qs(url.query).get("dark", ["1"])[0] != "0"
+                    query = urllib.parse.parse_qs(url.query)
+                    server.dark = query.get("dark", ["1"])[0] != "0"
+                    switch = query.get("switch", [SWITCH_STYLES[0]])[0]
+                    server.switch = switch if switch in SWITCH_STYLES else SWITCH_STYLES[0]
                     server.asker = server.names.get(self.client_address[0])
                     server.asks += 1
                     drawn = server.dropdown()
@@ -218,7 +223,7 @@ class Viewer:
             return
         self.asked_at = now
         try:
-            answer = json.loads(self.fetch(shown, "/dropdown?dark=%d" % (1 if self.dark() else 0)))
+            answer = json.loads(self.fetch(shown, "/dropdown?dark=%d&switch=%s" % (1 if self.dark() else 0, self.config["switch"])))
             self.body = for_viewer(answer["body"], chart_file(shown["name"]))
             self.failing_since = None
             self.save_chart(shown, answer.get("chart_at"), now)

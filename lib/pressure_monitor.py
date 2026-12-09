@@ -1210,11 +1210,13 @@ class Monitor:
         return ("Show %s" % config["peers"][0]["name"], peers.click("0"))
 
     def peer_switch(self):
-        """(label, click) of the switch in the delay card drawn for the Mac that asked: back to that Mac. The
-        click is a placeholder that the asking Mac replaces with its own (peers.for_viewer)."""
-        config, asker = self.peer_config, self.server.asker if self.server else None
-        if not config or config["switch"] != "card" or not asker:
+        """(label, click) of the switch in the delay card drawn for the Mac that asked, when that Mac uses the
+        card style: back to that Mac. The click is a placeholder that the asking Mac replaces with its own
+        (peers.for_viewer)."""
+        server = self.server
+        if not server or server.switch != "card" or not server.asker:
             return None
+        asker = server.asker
         return ("Back to %s" % asker, peers.BACK_CLICK)
 
     def draw_freeze_card(self, dark):
