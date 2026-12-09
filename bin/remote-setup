@@ -1,0 +1,125 @@
+#!/usr/bin/python3 -I
+"""Let this Mac show the other Macs' dropdowns, and answer them, over Tailscale.
+
+Run it on each Mac, then once more on the first one so it learns the others:
+  bin/remote-setup                      the first Mac: makes the shared token and prints it
+  bin/remote-setup --token <token>      every other Mac, with the first Mac's token
+
+What it does, skipping what is already done:
+  1. installs Tailscale's command-line version with Homebrew;
+  2. installs its background service, which starts when the Mac starts (asks for your password);
+  3. signs this Mac in to Tailscale: open the link it prints, with the same account on every Mac;
+  4. writes data/peers.json (kept out of git): this Mac's name, Tailscale address and the token,
+     and every other Mac on your Tailscale network;
+  5. restarts the monitor so it reads them.
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import peers  # noqa: E402
+
+BREW = shutil.which("brew") or "/opt/homebrew/bin/brew"
+TAILSCALE = "/opt/homebrew/bin/tailscale"
+TAILSCALED = "/opt/homebrew/bin/tailscaled"
+SERVICE = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"
+SIGN_IN_WAIT_S = 600
+
+
+def step(text):
+    print("\n==> " + text, flush=True)
+
+
+def status():
+    out = subprocess.run([TAILSCALE, "status", "--json"], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return {}
+
+
+def ipv4(addresses):
+    return next((a for a in addresses or [] if "." in a), None)
+
+
+def pretty(hostname):
+    """A Tailscale host name as a Mac's name: macbook-pro -> MacBook Pro."""
+    name = hostname.replace("-", " ").title()
+    for wrong, right in (("Macbook", "MacBook"), ("Imac", "iMac"), ("Mac Mini", "Mac mini")):
+        name = name.replace(wrong, right)
+    return name
+
+
+def this_mac_name():
+    """The Mac's own name without its owner's: "Someone's MacBook Pro" -> "MacBook Pro"."""
+    name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True).stdout.strip()
+    return re.sub(r"^.*['’]s\s+", "", name) or "Mac"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--token", help="the token the first Mac printed")
+    parser.add_argument("--name", help="this Mac's name in the dropdown (default: from its own name)")
+    args = parser.parse_args()
+    old = {}
+    if os.path.exists(peers.CONFIG_FILE):
+        with open(peers.CONFIG_FILE) as f:
+            old = json.load(f)
+
+    if not os.path.exists(TAILSCALE):
+        step("Installing Tailscale's command-line version with Homebrew")
+        subprocess.run([BREW, "install", "--formula", "tailscale"], check=True)
+    if not os.path.exists(SERVICE):
+        step("Installing Tailscale's background service (your Mac password)")
+        subprocess.run(["sudo", TAILSCALED, "install-system-daemon"], check=True)
+        time.sleep(3)
+
+    name = args.name or old.get("name") or this_mac_name()
+    if status().get("BackendState") != "Running":
+        step("Signing this Mac in to Tailscale: open the link below, with the same account on every Mac")
+        subprocess.run(["sudo", TAILSCALE, "up", "--operator=" + os.environ.get("USER", ""), "--accept-dns=false",
+                        "--hostname=" + peers.slug(name)], check=True)
+    deadline = time.time() + SIGN_IN_WAIT_S
+    while not ipv4(status().get("Self", {}).get("TailscaleIPs")):
+        if time.time() > deadline:
+            sys.exit("Tailscale did not give this Mac an address: run `tailscale status`.")
+        time.sleep(2)
+
+    state = status()
+    others = [{"name": pretty(peer["HostName"]), "address": ipv4(peer["TailscaleIPs"])}
+              for peer in state.get("Peer", {}).values()
+              if peer.get("OS") == "macOS" and ipv4(peer.get("TailscaleIPs"))]
+    token = args.token or old.get("token") or secrets.token_urlsafe(24)
+    config = {"name": name, "address": ipv4(state["Self"]["TailscaleIPs"]), "port": old.get("port", peers.DEFAULT_PORT),
+              "token": token, "peers": sorted(others, key=lambda peer: peer["name"])}
+    os.makedirs(os.path.dirname(peers.CONFIG_FILE), exist_ok=True)
+    with open(peers.CONFIG_FILE, "w") as f:
+        json.dump(config, f, indent=2)
+    os.chmod(peers.CONFIG_FILE, 0o600)
+
+    step("Restarting the monitor")
+    pids = subprocess.run(["/usr/bin/pgrep", "-f", "lib/pressure_monitor.py"], capture_output=True, text=True).stdout.split()
+    for pid in pids:
+        subprocess.run(["/bin/kill", pid])
+
+    step("Done")
+    print("This Mac: %s at %s" % (config["name"], config["address"]))
+    if others:
+        print("Shows: " + ", ".join(peer["name"] for peer in config["peers"]))
+    else:
+        print("No other Mac on your Tailscale network yet.")
+    if not args.token and not old.get("token"):
+        print("\nOn each other Mac, run:\n  bin/remote-setup --token %s\nthen run bin/remote-setup here again." % token)
+
+
+if __name__ == "__main__":
+    main()

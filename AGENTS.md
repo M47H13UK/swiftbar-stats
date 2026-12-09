@@ -26,4 +26,8 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
   menu bar; its cards sum to 808 pt, plus about 117 pt of menu rows and padding, so about 24 pt is left,
   and a delay footnote takes 15 of them. A new card (38 pt or more) does not fit there: add a line to an
   existing card instead, or free the space first.
+- Other Macs (`lib/peers.py`, `bin/remote-setup`, README): their settings, Tailscale addresses and the
+  token live only in `data/peers.json`; never write an address or the token into a tracked file. Tailscale
+  here is the Homebrew command-line version run as a system service (`tailscale status` shows it), signed in
+  with `--operator` so no command after setup needs sudo.
 - Each card's first line carries a `tooltip=` (the ⓘ): update its text when the card's meaning changes.

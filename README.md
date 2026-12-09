@@ -21,6 +21,22 @@ git clone https://github.com/M47H13UK/swiftbar-stats.git "$HOME/Library/Applicat
 
 The repo must live at that path. If SwiftBar already made the folder, move it aside first. `bin/setup` prints the one sudoers line that lets the plugin read Apple's CPU watts (`powermetrics`); everything else works without it. The T3 freeze markers only appear with [T3 Code](https://github.com/pingdotgg/t3code) installed.
 
+## See another Mac's stats
+
+With [Tailscale](https://tailscale.com) on each Mac, a row at the top of the dropdown shows another Mac's dropdown instead of this one's, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's.
+
+```sh
+bin/remote-setup                    # the first Mac: prints a token
+bin/remote-setup --token <token>    # each other Mac
+bin/remote-setup                    # the first Mac again, so it learns the others
+```
+
+- It installs Tailscale's command-line version with Homebrew and its background service, which starts with the Mac (it asks for your password), then prints a sign-in link: use the same Tailscale account on every Mac.
+- Each Mac answers only on its Tailscale address, never on the Wi-Fi, and only to the Macs in `data/peers.json` that send its token. That file is kept out of git.
+- A Mac that sleeps, or waits at the login screen after a restart, does not answer: the row says since when, and its last dropdown stays.
+- Tailscale signs a Mac out after 180 days unless you turn that off: in its admin console, Machines, each Mac's menu, Disable key expiry.
+- While another Mac is shown, this one asks it every 5 s with the dropdown open and every 30 s with it closed; the shown Mac draws its cards every 5 s while asked. Nothing is asked while this Mac's own dropdown is shown.
+
 ## Tests
 
 ```sh

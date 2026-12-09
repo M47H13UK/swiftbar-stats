@@ -12,6 +12,12 @@ import pressure_history as h
 import pressure_monitor as p
 import core_chart
 import cores
+import peers
+
+# ---- other Macs: never the real settings, selection or peer copies
+peer_dir = tempfile.mkdtemp()
+peers.CONFIG_FILE, peers.SELECT_DIR, peers.PEERS_DIR = peer_dir + "/peers.json", peer_dir + "/select", peer_dir + "/peers"
+os.makedirs(peers.SELECT_DIR)
 
 def check(name, got, want):
     ok = abs(got - want) < 0.005 if isinstance(want, float) else got == want
@@ -575,4 +581,142 @@ results += [check("the worker draws the freeze card once per summary and appeara
                   ["What makes T3 freeze · last 7 days | color", "--| image", "--Open data folder | href"]),
             check("before the image: the card's text lines in the submenu", [line.split(" | ")[0] for line in p.timeline_lines(dict(freezer.report, timeline=tl), None, None) if line.startswith("--")][:2],
                   ["--T3 froze 120 times in 7 days", "--Most often with delay 5 s or more: 37× as often as when calm"])]
+
+# ---- other Macs over Tailscale (peers.py)
+import threading, urllib.error
+def write_config(data):
+    with open(peers.CONFIG_FILE, "w") as f: json.dump(data, f)
+    return peers.load_config()
+good = {"name": "MacBook Pro", "address": "100.64.0.1", "token": "t0ken", "peers": [{"name": "MacBook Air", "address": "100.64.0.2"}]}
+results += [check("settings: read with the default port", write_config(good), dict(good, port=peers.DEFAULT_PORT)),
+            check("settings: without a token, a peer, or with a bad address, the monitor runs as before",
+                  [write_config(dict(good, token="")), write_config(dict(good, peers=[])), write_config(dict(good, address="not an address"))], [None] * 3),
+            check("settings: no file, nothing", (os.remove(peers.CONFIG_FILE), peers.load_config())[1], None)]
+try:
+    peers.Server(dict(good, address="192.168.1.5", peers=[]), lambda: None, "").bind()
+    refused = False
+except ValueError:
+    refused = True
+results.append(check("the server never listens outside Tailscale's addresses (the Wi-Fi)", refused, True))
+
+chart_page = peer_dir + "/chart.html"
+with open(chart_page, "w") as f: f.write("<p>chart</p>")
+drawn = [None]
+local = dict(good, address="127.0.0.1", port=0, peers=[{"name": "MacBook Air", "address": "127.0.0.1"}])
+server = peers.Server(local, lambda: drawn[0], chart_page, allow_any_address=True)
+server.bind()
+threading.Thread(target=server.httpd.serve_forever, daemon=True).start()
+port = server.httpd.server_address[1]
+def ask(path, token="t0ken"):
+    request = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), headers={"Authorization": "Bearer " + token})
+    try:
+        with peers._NO_PROXY.open(request, timeout=3) as r: return r.status, r.read()
+    except urllib.error.HTTPError as error: return error.code, b""
+import urllib.request
+status_before = ask("/dropdown?dark=0")[0]
+asks_before = server.asks
+drawn[0] = ("| image=PNG width=500 height=90\n", 42.0)
+status, answer = ask("/dropdown?dark=0")
+results += [check("a wrong token gets nothing, and asks for no drawing", (ask("/dropdown", "wrong")[0], server.asks), (403, 2)),
+            check("before the first drawing: try again later; the ask counted, so the monitor draws", (status_before, asks_before), (503, 1)),
+            check("the right token gets the dropdown, its summary time and the Mac's name",
+                  (status, json.loads(answer)), (200, {"name": "MacBook Pro", "body": "| image=PNG width=500 height=90\n", "chart_at": 42.0})),
+            check("the asker's appearance is kept for the next drawing", server.dark, False),
+            check("the chart page", ask("/chart"), (200, b"<p>chart</p>")),
+            check("anything else: not found", ask("/other")[0], 404)]
+stranger = peers.Server(dict(local, peers=[{"name": "Other", "address": "100.64.0.9"}]), lambda: drawn[0], chart_page, allow_any_address=True)
+results.append(check("the right token from an address not in the settings gets nothing", stranger.authorised("127.0.0.1", "Bearer t0ken"), False))
+server.httpd.shutdown()
+
+def touch_at(key, when):
+    open(peers.select_file(key), "a").close()
+    os.utime(peers.select_file(key), (when, when))
+two = dict(good, port=1, peers=[{"name": "MacBook Air", "address": "100.64.0.2"}, {"name": "Mac mini", "address": "100.64.0.3"}])
+picker = peers.Viewer(two, lambda: True, lambda: True, 5)
+picked = [picker.selected()]
+touch_at("1", 1000); picked.append(picker.selected()["name"])
+touch_at("this", 2000); picked.append(picker.selected())
+touch_at("0", 3000); picked.append(picker.selected()["name"])
+results.append(check("the Mac whose row was clicked last is shown; this Mac before any click", picked, [None, "Mac mini", None, "MacBook Air"]))
+
+clock, opened, calls, fail = [1000.0], [True], [], [False]
+def fake_fetch(peer, path):
+    calls.append((peer["name"], path))
+    if fail[0] == "503": raise urllib.error.HTTPError("http://x", 503, "drawing", {}, None)
+    if fail[0]: raise OSError("no route")
+    if path == "/chart": return b"<p>air chart</p>"
+    return json.dumps({"name": "MacBook Air", "body": "| image=X href=file:///Users/someone/Library/Application%20Support/SwiftBar/data/pressure/chart.html webview=true\n", "chart_at": 7.0}).encode()
+one = dict(good, port=1)
+viewer = peers.Viewer(one, lambda: opened[0], lambda: False, 5, clock=lambda: clock[0], fetch=fake_fetch)
+for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
+viewer.step()
+asked_while_own = list(calls)
+touch_at("0", 5000)
+fail[0] = "503"
+viewer.step()
+clock[0] += 1
+fail[0] = False
+first_answer_wait = (viewer.failing_since, viewer.body)
+viewer.step()
+air_chart = peers.chart_file("MacBook Air")
+results += [check("while this Mac's own dropdown is shown, nothing is asked", asked_while_own, []),
+            check("the Air still drawing its first dropdown is no failure", first_answer_wait, (None, None)),
+            check("showing the Air: asked again a second later, in the appearance here, then its chart page", calls,
+                  [("MacBook Air", "/dropdown?dark=0")] * 2 + [("MacBook Air", "/chart")]),
+            check("its chart's click opens the copy here", viewer.body, "| image=X href=file://%s webview=true\n" % air_chart.replace(" ", "%20")),
+            check("the copy of its chart page", open(air_chart).read(), "<p>air chart</p>")]
+del calls[:]
+clock[0] += 3; viewer.step()
+clock[0] += 3; viewer.step()
+asked_open = list(calls)
+del calls[:]
+opened[0] = False
+clock[0] += 6; viewer.step()
+clock[0] += 20; viewer.step()
+asked_closed_early = list(calls)
+clock[0] += 6; viewer.step()
+closed_calls = len(calls)
+del calls[:]
+opened[0] = True
+clock[0] += 1; viewer.step()
+results += [check("dropdown open: asked again after 5 s, the same chart page not fetched again", asked_open, [("MacBook Air", "/dropdown?dark=0")]),
+            check("dropdown closed: asked every 30 s", (asked_closed_early, closed_calls), ([], 1)),
+            check("asked at once when the dropdown opens", calls, [("MacBook Air", "/dropdown?dark=0")])]
+opened[0] = False
+fail[0] = True
+clock[0] += 31; viewer.step()
+first_failure = viewer.failing_since
+clock[0] += 31; viewer.step()
+kept = (viewer.failing_since, viewer.body is not None)
+fail[0] = False
+clock[0] += 31; viewer.step()
+results += [check("no answer: since when, kept across failures, the last dropdown still shown", (first_failure, kept), (clock[0] - 62, (clock[0] - 62, True))),
+            check("an answer clears it", viewer.failing_since, None)]
+
+results.append(check("a peer's dropdown cannot run a command here or end the menu early", peers.for_viewer(
+    "| image=A\nTop | bash=/bin/rm param1=-rf\n~~~\n| image=B shell=/bin/sh\n| image=C", "/x/chart.html"), "| image=A\n| image=C"))
+lines = p.switch_lines(one, None, None)
+when = time.mktime((2026, 12, 9, 22, 5, 0, 0, 0, -1))
+results += [check("switch row, one other Mac: a click shows it", lines,
+                  ["Show MacBook Air ⇄ | size=13 %s bash=/usr/bin/touch param1=%s terminal=false" % (p.TEXT, peers.select_file("0"))]),
+            check("switch row while the Air is shown: back to this Mac", untip(p.switch_lines(one, one["peers"][0], None)),
+                  ["Showing MacBook Air · back to MacBook Pro ⇄ | size=13 %s bash=/usr/bin/touch param1=%s terminal=false" % (p.TEXT, peers.select_file("this"))]),
+            check("switch row when the Air does not answer: since when, in orange", p.switch_lines(one, one["peers"][0], when)[0].split(" bash=")[0],
+                  "Showing MacBook Air · no answer since 22:05 · back to MacBook Pro ⇄ | size=13 color=%s" % p.ORANGE),
+            check("switch row, several Macs: a submenu", [line.split(" | ")[0] for line in p.switch_lines(two, None, None)], ["Show another Mac", "--MacBook Air", "--Mac mini"])]
+results.append(check("another Mac's copy has no clicks that would act here", p.lines_for_peer([
+    "zsh   12%% | font=Menlo size=12 %s %s" % (p.TEXT, p.ACTIVITY_MONITOR), "Open Activity Monitor | %s" % p.ACTIVITY_MONITOR,
+    "--Open data folder | href=file:///x/", "--Collecting data… | size=12"]),
+    ["zsh   12%% | font=Menlo size=12 %s" % p.TEXT, "--Collecting data… | size=12"]))
+
+shower = p.Monitor(write=[].append, power=False, peer_config=one)
+shower.body = "OWN\n"
+own_view = shower.dropdown()
+shower.viewer.shown, shower.viewer.body = one["peers"][0], "AIR\n"
+air_view = shower.dropdown()
+shower.viewer.body = None
+results += [check("the dropdown: the switch row, then this Mac's", own_view.split("\n")[1:], ["OWN", ""]),
+            check("then the Air's while it is shown", air_view.split("\n")[1:], ["AIR", ""]),
+            check("before the Air's first answer", shower.dropdown().split("\n")[1].split(" | ")[0], "Waiting for MacBook Air…"),
+            check("without settings: no switch row", p.Monitor(write=[].append, power=False).viewer, None)]
 print("%d of %d passed" % (sum(results), len(results)))

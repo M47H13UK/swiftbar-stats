@@ -23,6 +23,9 @@ Disk   = free space on the startup disk (the APFS container all its volumes shar
 Threads: the main loop ticks once a second and only reads counters and writes to SwiftBar. Everything
 that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
 history files, the 48-hour summary and chart, and the question to the window server.
+
+Other Macs = with data/peers.json (bin/remote-setup), a row at the top of the dropdown shows another Mac's
+         dropdown instead of this one's, over Tailscale (lib/peers.py). The menu bar stays this Mac's.
 """
 
 import collections
@@ -43,6 +46,7 @@ import chart  # noqa: E402
 import core_chart  # noqa: E402
 import cards  # noqa: E402
 import cores  # noqa: E402
+import peers  # noqa: E402
 import pill  # noqa: E402
 import pressure_history as history  # noqa: E402
 
@@ -109,6 +113,7 @@ STREAM_SEPARATOR = b"~~~\n"        # SwiftBar shows what came before it (trailin
 MENU_WINDOW_LAYER = 101            # kCGPopUpMenuWindowLevel
 MENU_WINDOWS_FRESH_S = 3
 CARDS_CLOSED_S = 15      # the cards are redrawn every SAMPLE_S while the dropdown is open, this often while it is closed
+PEER_DRAW_MIN_S = SAMPLE_S - 1   # another Mac's ask is drawn for at most this often: one drawing per ask at its 5 s
 
 MEMORY_LEVELS = {1: ("normal", GREEN), 2: ("warning", YELLOW), 4: ("critical", RED)}
 HEAT_STATES = {0: ("nominal", GREEN, ""), 1: ("fair", GREEN, ""),
@@ -965,6 +970,32 @@ def freeze_card(conditions):
     return lines, [(row["name"], row["rate"] / top if top else 0, label(row), rgb(colour(row))) for row in rated]
 
 
+def switch_lines(config, shown, failing_since):
+    """The row at the top of the dropdown that switches Macs: one click with one other Mac, a submenu with
+    more. While another Mac is shown it names that Mac, and in orange since when it has not answered."""
+    def touch(key):
+        return "bash=/usr/bin/touch param1=%s terminal=false" % peers.select_file(key)
+
+    others = config["peers"]
+    if shown is None:
+        if len(others) == 1:
+            return ["Show %s ⇄ | size=13 %s %s" % (others[0]["name"], TEXT, touch("0"))]
+        return ["Show another Mac | size=13 %s" % TEXT] + [
+            "--%s | %s %s" % (peer["name"], TEXT, touch(str(index))) for index, peer in enumerate(others)]
+    if failing_since is None:
+        return ["Showing %s · back to %s ⇄ | size=13 %s %s" % (shown["name"], config["name"], TEXT, touch(peers.THIS_MAC))]
+    return ["Showing %s · no answer since %s · back to %s ⇄ | size=13 color=%s %s" % (
+        shown["name"], time.strftime("%H:%M", time.localtime(failing_since)), config["name"], ORANGE, touch(peers.THIS_MAC))]
+
+
+def lines_for_peer(lines):
+    """The dropdown's lines as another Mac shows them: without the clicks that would act on that Mac
+    (Activity Monitor, the data folder)."""
+    action = " " + ACTIVITY_MONITOR
+    return [line.replace(action, "") for line in lines
+            if not line.startswith(("Open Activity Monitor |", "--Open data folder |"))]
+
+
 def fmt_hours(hours):
     return "%d min" % round(hours * 60) if hours < 1 else "%.1f h" % hours if hours < 9.95 else "%d h" % round(hours)
 
@@ -980,7 +1011,7 @@ class Monitor:
     """State shared between the main loop and the helper threads. Each field has one writer; the main
     loop only reads the helpers' fields, so a helper that is stuck costs freshness, never the menu bar."""
 
-    def __init__(self, write=None, probe_command=None, power=None):
+    def __init__(self, write=None, probe_command=None, power=None, peer_config=None):
         self.write = write or (lambda data: os.write(1, data))
         self.probe_command = probe_command or PROBE_COMMAND
         self.cores = os.cpu_count() or 1
@@ -1036,6 +1067,14 @@ class Monitor:
         self.report = None
         self.menu_windows = (0, 0.0)                       # (count, awake seconds when counted)
         self.rows = queue.Queue()                          # history rows waiting to be written
+        self.dark = True                                   # this Mac's appearance, read by the worker
+
+        # other Macs (lib/peers.py), without data/peers.json none of it
+        config = peer_config or peers.load_config()
+        self.peer_config = config
+        self.peer_body = None                              # (the dropdown drawn for a peer, its summary time)
+        self.server = peers.Server(config, self.drawn_for_peer, CHART_PAGE) if config else None
+        self.viewer = peers.Viewer(config, lambda: self.dropdown_open(awake_seconds()), lambda: self.dark, SAMPLE_S) if config else None
 
     # ----- main loop -----
 
@@ -1044,7 +1083,10 @@ class Monitor:
         self.restore()
         self.cpu_power = cores.CpuPower(clock=awake_seconds)
         self.cpu_power.start()
-        for target in (self.probe_loop, self.writer_loop, self.worker_loop, self.window_loop):
+        targets = [self.probe_loop, self.writer_loop, self.worker_loop, self.window_loop]
+        if self.server:
+            targets += [self.server.serve, self.viewer.run]
+        for target in targets:
             threading.Thread(target=target, daemon=True).start()
         try:
             self.loop()
@@ -1137,6 +1179,17 @@ class Monitor:
         if drawn is not None:
             self.card_body = "\n".join(drawn) + "\n"
             self.card_version += 1
+
+    def draw_peer_cards(self, now, now_up, dark):
+        """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the worker."""
+        drawn = cards.assemble(lines_for_peer(self.body_lines(now, now_up)), self.drawers(now), dark)
+        if drawn is not None:
+            report = self.report
+            self.peer_body = ("\n".join(drawn) + "\n", report.get("computed_at") if report else None)
+
+    def drawn_for_peer(self):
+        """What the server sends a peer: the latest drawing, or None before the first."""
+        return self.peer_body
 
     def draw_freeze_card(self, dark):
         """Draw the freeze card when the summary or the appearance changed. Runs in the worker."""
@@ -1327,7 +1380,7 @@ class Monitor:
         """
         count, counted_up = self.menu_windows
         submenu_open = count >= 2 and now_up - counted_up <= MENU_WINDOWS_FRESH_S   # the dropdown and a submenu
-        body = self.shown_body if submenu_open and self.shown_body else self.body
+        body = self.shown_body if submenu_open and self.shown_body else self.dropdown()
         block = (self.header_text + "\n---\n" + body).encode()
         if block == self.sent:
             return
@@ -1335,6 +1388,20 @@ class Monitor:
         self.write(STREAM_SEPARATOR)   # a separate small write: a pipe never splits one
         self.sent, self.shown_body = block, body
         self.bytes_out += len(block) + len(STREAM_SEPARATOR)
+
+    def dropdown(self):
+        """The dropdown to send: this Mac's, or with other Macs set up, the switch row above this Mac's
+        or the shown Mac's."""
+        viewer = self.viewer
+        if viewer is None:
+            return self.body
+        shown, body, failing_since = viewer.shown, viewer.body, viewer.failing_since   # one read each: the viewer writes them
+        rows = "\n".join(switch_lines(self.peer_config, shown, failing_since)) + "\n"
+        if shown is None:
+            return rows + self.body
+        if body is None:
+            return rows + "%s %s… | size=12 %s\n" % ("Waiting for" if failing_since is None else "No answer yet from", shown["name"], MUTED)
+        return rows + body
 
     def dropdown_open(self, now_up):
         count, counted_up = self.menu_windows
@@ -1391,9 +1458,9 @@ class Monitor:
     def worker_loop(self):
         """Everything slow or able to stall: other programs, the summary, the chart, the state file."""
         due = collections.defaultdict(float)
-        dark = True
         restart_asked = 0.0
-        cards_drawn = float("-inf")
+        cards_drawn = peer_cards_drawn = float("-inf")
+        peer_asks_drawn = 0
 
         def every(name, seconds, now_up):
             if now_up >= due[name]:
@@ -1421,10 +1488,15 @@ class Monitor:
                     self.read_energy(now_up)
                     self.read_cores()
                 # Drawing the cards costs about 0.2 s and each send about 70 KB, which SwiftBar keeps:
-                # every few seconds only while someone looks.
-                if now_up - cards_drawn >= (SAMPLE_S if self.dropdown_open(now_up) else CARDS_CLOSED_S):
-                    self.draw_cards(now, now_up, dark)
+                # every few seconds only while someone looks, here or from another Mac.
+                looking_here = self.dropdown_open(now_up) and not (self.viewer and self.viewer.shown)
+                if now_up - cards_drawn >= (SAMPLE_S if looking_here else CARDS_CLOSED_S):
+                    self.draw_cards(now, now_up, self.dark)
                     cards_drawn = now_up
+                if self.server and self.server.asks != peer_asks_drawn and now_up - peer_cards_drawn >= PEER_DRAW_MIN_S:
+                    peer_asks_drawn = self.server.asks
+                    self.draw_peer_cards(now, now_up, self.server.dark)
+                    peer_cards_drawn = now_up
                 if self.bytes_out > RESTART_AFTER_BYTES and now_up - restart_asked > RESTART_RETRY_S and (
                         self.bytes_out > RESTART_FORCED_BYTES
                         or (self.samples and self.samples[-1]["load"] < RESTART_CALM_LOAD
@@ -1436,7 +1508,7 @@ class Monitor:
                 if every("top", TOP_REFRESH_S, now_up):
                     self.processes = top_processes()
                 if every("appearance", APPEARANCE_REFRESH_S, now_up):
-                    dark = dark_appearance()
+                    self.dark = dark_appearance()
             except Exception:  # noqa: BLE001 - a failed chore is retried on its next turn
                 pass
             time.sleep(1)
