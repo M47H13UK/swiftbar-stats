@@ -31,3 +31,10 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
   here is the Homebrew command-line version run as a system service (`tailscale status` shows it), signed in
   with `--operator` so no command after setup needs sudo.
 - Each card's first line carries a `tooltip=` (the ⓘ): update its text when the card's meaning changes.
+- The pop-over (`lib/web.py`, `lib/web_page.html`): a left click on the menu bar item opens the dropdown as a
+  page served on 127.0.0.1 only, with a key from `~/Library/Caches/swiftbar-pressure/web.json` (mode 600) in
+  the item's link; a right click opens the native menu. The page shows the same card images. It may run a
+  click only from this Mac's own dropdown, found by its id; another Mac's lines never run anything here.
+  `web_page.html` is read on every page load: a change to it needs no restart, a change to `web.py` does.
+  SwiftBar 2.1.1 puts its own "SwiftBar: pressure" bar above the page, and a click on the menu bar item while
+  the pop-over is open loads it again instead of closing it: a click outside closes it.

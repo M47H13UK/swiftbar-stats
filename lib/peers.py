@@ -12,7 +12,8 @@ The menu bar number stays this Mac's. The dropdown starts with tabs, one per Mac
 pill (tabs.py); a click on them touches the next Mac's selection file, and the Mac whose file was
 touched last is shown. This Mac asks each other Mac for its pill, and the shown one for its dropdown
 too: every open_poll_s while the dropdown is open, at once when it opens, every CLOSED_POLL_S while
-it is closed.
+it is closed. While the web page is open (web.py) it asks every Mac for its dropdown, so its tabs
+switch at once.
 
 Settings: data/peers.json, kept out of git, written by bin/remote-setup:
   {"name": "MacBook Pro", "address": "100.x.y.z", "port": 7655, "token": "...",
@@ -195,20 +196,22 @@ class Viewer:
     """Which Mac the dropdown shows, the shown Mac's latest dropdown and every other Mac's pill. Runs in its
     own thread; the main loop and the worker only read `shown`, `body`, `pills` and `failing`."""
 
-    def __init__(self, config, dropdown_open, dark, open_poll_s, clock=time.time, fetch=None):
+    def __init__(self, config, dropdown_open, dark, open_poll_s, clock=time.time, fetch=None, wants_all=None):
         self.config = config
         self.dropdown_open = dropdown_open     # () -> bool: this Mac's dropdown is open
         self.dark = dark                       # () -> bool: this Mac's appearance
         self.open_poll_s = open_poll_s
         self.clock = clock
         self.fetch = fetch or self._fetch      # (peer, path) -> bytes
+        self.wants_all = wants_all or (lambda: False)   # () -> bool: ask every Mac for its dropdown (the web page is open)
         self.shown = None                      # the peer shown, or None for this Mac
         self.body = None                       # its dropdown, rewritten for this Mac
+        self.bodies = {}                       # peer name -> its last dropdown, rewritten for this Mac
         self.pills = {}                        # peer name -> its last pill
         self.failing = {}                      # peer name -> wall time of its first failed ask since its last answer
         self.asked_at = float("-inf")
         self.was_open = False
-        self.chart = None                      # (summary time, wall time) of the chart page fetched last
+        self.charts = {}                       # peer name -> (summary time, wall time) of its chart page fetched last
 
     @property
     def failing_since(self):
@@ -225,8 +228,8 @@ class Viewer:
 
     def step(self):
         shown = self.selected()
-        if shown != self.shown:
-            self.shown, self.body, self.asked_at, self.chart = shown, None, float("-inf"), None
+        if shown != self.shown:                  # its last dropdown shows until the new one comes
+            self.shown, self.body, self.asked_at = shown, self.bodies.get(shown["name"]) if shown else None, float("-inf")
         now, is_open = self.clock(), self.dropdown_open()
         opened, self.was_open = is_open and not self.was_open, is_open
         first = shown is not None and self.body is None and shown["name"] not in self.failing
@@ -234,10 +237,11 @@ class Viewer:
         if now - self.asked_at < interval and not opened:
             return
         self.asked_at = now
+        everything = self.wants_all()
         for peer in self.config["peers"]:
             if first and peer != shown:
                 continue                         # the shown Mac's first dropdown goes before the others' pills
-            self.ask(peer, peer == shown, now)
+            self.ask(peer, peer == shown or everything, now)
 
     def ask(self, peer, whole, now):
         """Ask one Mac for its pill, and with `whole` for its dropdown too."""
@@ -245,7 +249,9 @@ class Viewer:
         try:
             if whole:
                 answer = json.loads(self.fetch(peer, "/dropdown?dark=%d" % (1 if self.dark() else 0)))
-                self.body = for_viewer(answer["body"], chart_file(name))
+                self.bodies[name] = for_viewer(answer["body"], chart_file(name))
+                if peer == self.shown:
+                    self.body = self.bodies[name]
                 self.save_chart(peer, answer.get("chart_at"), now)
             else:
                 answer = json.loads(self.fetch(peer, "/pill"))
@@ -260,9 +266,10 @@ class Viewer:
             self.failing.setdefault(name, now)
 
     def save_chart(self, peer, chart_at, now):
-        """Keep a copy of the shown Mac's chart page for its chart's click: again when its summary changed,
-        at most every CHART_POLL_S."""
-        if self.chart and (self.chart[0] == chart_at or now - self.chart[1] < CHART_POLL_S):
+        """Keep a copy of a Mac's chart page for its chart's click: again when its summary changed, at most
+        every CHART_POLL_S."""
+        last = self.charts.get(peer["name"])
+        if last and (last[0] == chart_at or now - last[1] < CHART_POLL_S):
             return
         page = self.fetch(peer, "/chart")
         path = chart_file(peer["name"])
@@ -271,7 +278,7 @@ class Viewer:
         with open(tmp, "wb") as f:
             f.write(page)
         os.replace(tmp, path)
-        self.chart = (chart_at, now)
+        self.charts[peer["name"]] = (chart_at, now)
 
     def selected(self):
         """The peer whose selection file was touched last, or None for this Mac."""

@@ -13,7 +13,7 @@ Power  = watts the whole Mac draws (the SMC's system power reading), averaged ov
          the history for the 48-hour power chart (lib/chart.py draw_power).
 Cores  = each core's use and the CPU and GPU watts (lib/cores.py), drawn as columns (lib/core_chart.py).
          CPU watts are Apple's powermetrics figure, through a sudoers rule for that one command.
-Fans   = each fan's speed against its highest and the heat state, on a Mac that has fans: the first line.
+Fans   = each fan's speed against its highest, on a Mac that has fans: a line in the CPU card.
 Temp   = the chip's hottest reading against THROTTLE_C: the CPU card's second line where the SMC has it.
 Disk   = free space on the startup disk (the APFS container all its volumes share), read by the worker:
          a part of its own colour at the end of the menu bar pill under DISK_SHOW_GB, and beside the RAM
@@ -27,6 +27,9 @@ history files, the 48-hour summary and chart, and the question to the window ser
 Other Macs = with data/peers.json (bin/remote-setup), tabs at the top of the dropdown, one per Mac with its
          menu bar pill (lib/tabs.py), show another Mac's dropdown instead of this one's, over Tailscale
          (lib/peers.py). The menu bar stays this Mac's.
+Web page = a left click on the menu bar item opens the dropdown as a small web page in SwiftBar's
+         pop-over (lib/web.py): its tabs switch without closing it, what can be clicked shows a hand
+         pointer, and an explanation shows only on its ⓘ. A right click opens the native menu.
 """
 
 import collections
@@ -51,6 +54,7 @@ import peers  # noqa: E402
 import pill  # noqa: E402
 import pressure_history as history  # noqa: E402
 import tabs  # noqa: E402
+import web  # noqa: E402
 
 TICK_S = 1               # the main loop's timer; how late it fires is one of the two delay measurements
 SAMPLE_S = 5             # readings, history rows and dropdown refreshes
@@ -68,6 +72,7 @@ GPU_REFRESH_S = 10
 TOP_REFRESH_S = 30
 REPORT_REFRESH_S = 5     # history.summary() decides by itself when to recompute
 APPEARANCE_REFRESH_S = 60
+SCREEN_REFRESH_S = 60    # how often the worker reads the screen's height, for the web pop-over's
 PERSIST_S = 60
 LOAD_GREEN_MAX = 150     # set from experience on this Mac: 520 still usable, 860 unusable
 LOAD_ORANGE_MAX = 400
@@ -1066,7 +1071,13 @@ class Monitor:
         self.server = peers.Server(config, self.own_pill, self.drawn_for_peer, CHART_PAGE) if config else None
         self.tabs_line = None                              # the tabs as a SwiftBar line, drawn by the worker
         self.tabs_key = None                               # what they were drawn from
-        self.viewer = peers.Viewer(config, lambda: self.dropdown_open(awake_seconds()), lambda: self.dark, SAMPLE_S) if config else None
+
+        # the web page (lib/web.py): bound by run(); without it the menu bar item opens the native menu
+        self.web = web.Server(self.web_state, self.web_chart_path)
+        self.web_height = 600                              # pt: the pop-over's, set by the worker
+        self.screen_h = web.FALLBACK_SCREEN_H
+        self.viewer = peers.Viewer(config, lambda: self.dropdown_open(awake_seconds()), lambda: self.dark, SAMPLE_S,
+                                   wants_all=self.web.active) if config else None
 
     # ----- main loop -----
 
@@ -1076,6 +1087,8 @@ class Monitor:
         self.cpu_power = cores.CpuPower(clock=awake_seconds)
         self.cpu_power.start()
         targets = [self.probe_loop, self.writer_loop, self.worker_loop, self.window_loop]
+        if self.web.bind():
+            targets.append(self.web.serve)
         if self.server:
             targets += [self.server.serve, self.viewer.run]
         for target in targets:
@@ -1238,17 +1251,9 @@ class Monitor:
 
     def draw_tabs(self):
         """Draw the tabs again when what they show changed. Runs in the worker; the main loop sends them."""
-        viewer, config = self.viewer, self.peer_config
-        order = peers.tab_order(config)
-        shown_key = peers.THIS_MAC if viewer.shown is None else str(config["peers"].index(viewer.shown))
-        own = self.own_pill()
-        pills = []
-        for key, name in order:
-            parts = own if key == peers.THIS_MAC else viewer.pills.get(name)
-            if key != peers.THIS_MAC and (parts is None or name in viewer.failing):
-                parts = [(parts[0][0] if parts else "·", tabs.SILENT_FILL)]   # no answer: its last load, in grey
-            pills.append((name, parts or [("·", tabs.SILENT_FILL)]))
-        selected = [key for key, _ in order].index(shown_key)
+        order = peers.tab_order(self.peer_config)
+        pills = [(name, parts) for _, name, parts in self.tab_pills()]
+        selected = [key for key, _ in order].index(self.shown_key())
         key = (tuple((name, tuple(parts)) for name, parts in pills), selected, self.dark)
         if key == self.tabs_key:
             return
@@ -1258,6 +1263,45 @@ class Monitor:
         following = order[(selected + 1) % len(order)][0]
         self.tabs_line = "| image=%s width=%d height=%d %s" % (drawn + (peers.click(following),))
         self.tabs_key = key
+
+    def shown_key(self):
+        """The selection key of the Mac shown: peers.THIS_MAC, or the peer's index."""
+        shown = self.viewer.shown if self.viewer else None
+        return peers.THIS_MAC if shown is None else str(self.peer_config["peers"].index(shown))
+
+    def tab_pills(self):
+        """[(selection key, name, pill)] of every Mac in tab order. A Mac that does not answer keeps its
+        last load, in grey."""
+        viewer, own, out = self.viewer, self.own_pill(), []
+        for key, name in peers.tab_order(self.peer_config):
+            parts = own if key == peers.THIS_MAC else viewer.pills.get(name)
+            if key != peers.THIS_MAC and (parts is None or name in viewer.failing):
+                parts = [(parts[0][0] if parts else "·", tabs.SILENT_FILL)]
+            out.append((key, name, parts or [("·", tabs.SILENT_FILL)]))
+        return out
+
+    def web_state(self):
+        """What the web page shows (web.Server): the tabs, the shown Mac, and each Mac's dropdown."""
+        own = self.card_body or self.body
+        if self.viewer is None:
+            return {"dark": self.dark, "shown": peers.THIS_MAC, "tabs": [], "bodies": {peers.THIS_MAC: own}, "silent": {}}
+        viewer, peer_list = self.viewer, self.peer_config["peers"]
+        bodies, silent, tab_list = {}, {}, []
+        for key, name, parts in self.tab_pills():
+            since = None if key == peers.THIS_MAC else viewer.failing.get(name)
+            bodies[key] = own if key == peers.THIS_MAC else viewer.bodies.get(peer_list[int(key)]["name"])
+            silent[key] = time.strftime("%H:%M", time.localtime(since)) if since is not None else None
+            tab_list.append({"key": key, "name": name, "pill": parts, "silent": since is not None})
+        return {"dark": self.dark, "shown": self.shown_key(), "tabs": tab_list, "bodies": bodies, "silent": silent}
+
+    def web_chart_path(self, key):
+        """A Mac's chart page for the web page, by selection key; None for an unknown key."""
+        if key == peers.THIS_MAC:
+            return CHART_PAGE
+        peer_list = self.peer_config["peers"] if self.peer_config else []
+        if key.isdigit() and int(key) < len(peer_list):
+            return peers.chart_file(peer_list[int(key)]["name"])
+        return None
 
     def disk_text(self):
         """The disk's part of the RAM card's heading, ("Disk 33 GB free", colour), or None before a reading."""
@@ -1404,7 +1448,7 @@ class Monitor:
         count, counted_up = self.menu_windows
         submenu_open = count >= 2 and now_up - counted_up <= MENU_WINDOWS_FRESH_S   # the dropdown and a submenu
         body = self.shown_body if submenu_open and self.shown_body else self.dropdown()
-        block = (self.header_text + "\n---\n" + body).encode()
+        block = (self.header_text + self.web.link(self.web_height) + "\n---\n" + body).encode()
         if block == self.sent:
             return
         self.write(block)
@@ -1429,8 +1473,9 @@ class Monitor:
         return top + body
 
     def dropdown_open(self, now_up):
+        """The native menu or the web page is open."""
         count, counted_up = self.menu_windows
-        return count >= 1 and now_up - counted_up <= MENU_WINDOWS_FRESH_S
+        return (count >= 1 and now_up - counted_up <= MENU_WINDOWS_FRESH_S) or self.web.active()
 
     def charger_w(self):
         """The charger's watts for the menu bar while it gives power, else None."""
@@ -1536,6 +1581,10 @@ class Monitor:
                     self.processes = top_processes()
                 if every("appearance", APPEARANCE_REFRESH_S, now_up):
                     self.dark = dark_appearance()
+                if every("screen", SCREEN_REFRESH_S, now_up):
+                    self.screen_h = web.screen_height()
+                if every("web height", SAMPLE_S, now_up):
+                    self.web_height = web.popover_height(self.web_state(), self.screen_h)
             except Exception:  # noqa: BLE001 - a failed chore is retried on its next turn
                 pass
             time.sleep(1)

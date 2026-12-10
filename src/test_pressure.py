@@ -750,4 +750,139 @@ results.append(check("the tabs draw as wide as the cards and HEIGHT tall, in bot
                      [tabs.draw([("A", [("1", "#30d158")])], 0, dark)[1:] for dark in (True, False)]
                      + [tabs.draw([("MacBook Air", [("2.3", "#30d158")]), ("MacBook Pro", [("40 · 60W", "#30d158")]), ("Mac mini", [("1.2", tabs.SILENT_FILL)])], 0, True)[1:]],
                      [(500, tabs.HEIGHT)] * 3))
+# ---- the web page in SwiftBar's pop-over (web.py)
+import web
+own_body = "\n".join([
+    '| image=AAA width=500 height=55 tooltip="Delay: how late.\\nIt is the lag."',
+    '| image=BBB width=500 height=89 bash=/usr/bin/open param1=-b param2=com.apple.ActivityMonitor terminal=false tooltip="Top"',
+    '| image=CCC width=500 height=196 href=file:///x/data/pressure/chart.html webview=true webvieww=640 webviewh=476',
+    '---',
+    'What makes T3 freeze · last 7 days | color=#1d1d1f,#f2f2f7 tooltip="Which slow-down"',
+    '--| image=DDD width=500 height=163',
+    '--Open data folder | href=file:///x/data/',
+    'Waiting a while | size=11 color=#888888', ''])
+mine, theirs = web.blocks(own_body, True, True), web.blocks(own_body, True, False)
+monitor_id = web.action_id(cards.parse(own_body.split("\n")[1])[1])
+results += [check("web: a card per image line, a row with its submenu, text otherwise",
+                  [(b["t"], b.get("h"), len(b.get("kids", []))) for b in mine], [("card", 55.0, 0), ("card", 89.0, 0), ("card", 196.0, 0), ("row", None, 2), ("text", None, 0)]),
+            check("web: an explanation keeps its line breaks; the dark colour of a pair; a text's size",
+                  (mine[0]["tip"], mine[3]["color"], mine[4]["color"], mine[4]["size"]), ("Delay: how late.\nIt is the lag.", "#f2f2f7", "#888888", 11.0)),
+            check("web: this Mac's clicks carry an id, the chart opens in the page, a picture comes as data",
+                  (mine[1]["act"] == monitor_id, mine[2]["chart"], mine[2]["act"], mine[3]["kids"][1]["act"] is not None, mine[0]["src"][:22]),
+                  (True, True, None, True, "data:image/png;base64,")),
+            check("web: another Mac's dropdown runs nothing here; its chart still opens", (theirs[1]["act"], theirs[3]["kids"][1]["act"], theirs[2]["chart"]), (None, None, True)),
+            check("web: a click is found by its id when the lines around it change",
+                  web.find_action("\n".join(reversed(own_body.split("\n"))), monitor_id)["param2"], "com.apple.ActivityMonitor"),
+            check("web: an unknown id finds nothing", web.find_action(own_body, "0" * 12), None)]
+
+ran = []
+real_run_action, web.run_action = web.run_action, lambda params: ran.append(params) or True
+web_dir = tempfile.mkdtemp()
+web_chart = web_dir + "/chart.html"
+with open(web_chart, "w") as f: f.write("<p>own chart</p>")
+web_clock = [100.0]
+page_state = {"dark": True, "shown": "this", "tabs": [{"key": "0", "name": "MacBook Air", "pill": [["2.3", "#30d158"]], "silent": False},
+                                                      {"key": "this", "name": "MacBook Pro", "pill": [["40 · 60W", "#30d158"]], "silent": False}],
+              "bodies": {"this": own_body, "0": "| image=EEE width=500 height=70\n"}, "silent": {"this": None, "0": None}}
+page_server = web.Server(lambda: page_state, lambda key: web_chart if key == "this" else None, key_file=web_dir + "/web.json", clock=lambda: web_clock[0])
+bound = page_server.bind()
+threading.Thread(target=page_server.serve, daemon=True).start()
+def open_page(path, key=None, host=None, method="GET", in_address=None):
+    key = page_server.key if key is None else key
+    navigation = path.split("?")[0] in ("/", "/chart") if in_address is None else in_address
+    url = "http://127.0.0.1:%d%s" % (page_server.port, path) + (("&" if "?" in path else "?") + "k=" + key if navigation else "")
+    request = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+    if not navigation: request.add_header("X-Key", key)
+    if host: request.add_header("Host", host)
+    try:
+        with peers._NO_PROXY.open(request, timeout=3) as r: return r.status, r.read(), dict(r.headers)
+    except urllib.error.HTTPError as error: return error.code, b"", {}
+first_page = open_page("/")
+version = json.loads(open_page("/state")[1])["views"]["this"]["v"]
+held = json.loads(open_page("/state?have=this:" + version)[1])["views"]
+for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
+selected = (open_page("/select?mac=0", method="POST")[0], os.path.exists(peers.select_file("0")), open_page("/select?mac=9", method="POST")[0])
+acted = (open_page("/act?id=" + monitor_id, method="POST")[0], [r.get("param2") for r in ran],
+         open_page("/act?id=" + web.action_id(cards.parse(own_body.split("\n")[2])[1]), method="POST")[0])
+charts_asked = (open_page("/chart?mac=this")[:2], open_page("/chart?mac=7")[0])
+was_active = page_server.active()
+web_clock[0] += web.OPEN_S + 1
+now_closed = page_server.active()
+results += [check("web: listens on 127.0.0.1 only", (bound, page_server.httpd.server_address[0]), (True, "127.0.0.1")),
+            check("web: no key, a wrong key, or another host name (a browser page) gets nothing",
+                  [open_page("/", key="")[0], open_page("/", key="wrong")[0], open_page("/", host="evil.example:%d" % page_server.port)[0]], [403] * 3),
+            check("web: the page, with its first state inside, never cached, scripts only its own",
+                  (first_page[0], b'"shown":"this"' in first_page[1], b"/*STATE*/" not in first_page[1], first_page[2].get("Cache-Control"),
+                   "default-src 'none'" in first_page[2].get("Content-Security-Policy", "")), (200, True, True, "no-store", True)),
+            check("web: a Mac the page already holds is not sent again", ("blocks" in held["this"], "blocks" in held["0"]), (False, True)),
+            check("web: a tab click shows that Mac (its selection file); an unknown Mac is refused", selected, (204, True, 404)),
+            check("web: a click runs this Mac's action; the chart's is the page's own", acted, (204, ["com.apple.ActivityMonitor"], 404)),
+            check("web: the page's calls need the key in their header, not in the address (a sandboxed chart knows that one)",
+                  [open_page(path, method=method, in_address=True)[0] for path, method in (("/state", "GET"), ("/select?mac=0", "POST"), ("/act?id=" + monitor_id, "POST"))], [403] * 3),
+            check("web: a chart page runs sandboxed, without this server's origin", open_page("/chart?mac=this")[2].get("Content-Security-Policy"), "sandbox allow-scripts"),
+            check("web: a Mac's chart page; an unknown Mac's, not found", charts_asked, ((200, b"<p>own chart</p>"), 404)),
+            check("web: open while the page asks, closed OPEN_S after its last ask", (was_active, now_closed), (True, False)),
+            check("web: the key is kept for this user only", oct(os.stat(web_dir + "/web.json").st_mode & 0o777), "0o600")]
+old_port, old_key = page_server.port, page_server.key
+page_server.httpd.shutdown(); page_server.httpd.server_close()
+again = web.Server(lambda: page_state, lambda key: None, key_file=web_dir + "/web.json")
+again.bind()
+results.append(check("web: after a restart the same port and key, so a page left open keeps working", (again.port, again.key), (old_port, old_key)))
+again.httpd.server_close()
+web.run_action = real_run_action
+results += [check("web: the link opens the page in SwiftBar's pop-over",
+                  again.link(800), " href=http://127.0.0.1:%d/?k=%s webview=true webvieww=520 webviewh=800" % (old_port, old_key)),
+            check("web: no link before the server listens", web.Server(lambda: None, lambda key: None).link(800), ""),
+            check("web: the pop-over as tall as the tallest Mac and SwiftBar's bar, in steps, never past the screen",
+                  (web.popover_height(page_state, 2000), web.popover_height(page_state, 400)),
+                  (-(-(web.PAD_H + web.TABS_H + 55 + 89 + 196 + web.ROW_H + web.TEXT_H + web.TITLE_BAR_H) // web.HEIGHT_STEP) * web.HEIGHT_STEP, 400 - web.SCREEN_MARGIN))]
+
+linked = p.Monitor(write=[].append, power=False)
+linked.web.port, linked.web.key = 4321, "k" * 24
+sent = []
+linked.write = sent.append
+linked.tick(time.time(), up)
+results.append(check("the menu bar item opens the page; the native menu stays for a right click",
+                     (" href=http://127.0.0.1:4321/?k=%s webview=true webvieww=520 webviewh=" % ("k" * 24)) in sent[0].decode().split("\n")[0], True))
+
+air_only = dict(good, port=1)
+cache_calls, cache_open = [], [False]
+def cache_fetch(peer, path):
+    cache_calls.append(path)
+    if path == "/chart": return b"<p>c</p>"
+    if path == "/pill": return json.dumps({"pill": [["2.3", "#30d158"]]}).encode()
+    return json.dumps({"pill": [["2.3", "#30d158"]], "body": "AIR %d\n" % len(cache_calls), "chart_at": 1.0}).encode()
+cache_clock = [5000.0]
+cacher = peers.Viewer(air_only, lambda: False, lambda: True, 5, clock=lambda: cache_clock[0], fetch=cache_fetch, wants_all=lambda: cache_open[0])
+for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
+cacher.step()
+pill_only = list(cache_calls)
+cache_open[0] = True
+cache_clock[0] += 31; cacher.step()
+cached = dict(cacher.bodies)
+touch_at("0", 9000)
+del cache_calls[:]
+cache_open[0] = False
+cacher.shown = None
+cacher.step()
+results += [check("viewer: with the page closed and this Mac shown, the Air's pill only", pill_only, ["/pill"]),
+            check("viewer: with the page open, every Mac's dropdown, kept by name", (sorted(cached), cached["MacBook Air"].startswith("AIR")), (["MacBook Air"], True)),
+            check("viewer: a tab switch shows the Mac's last dropdown at once, then asks for a new one",
+                  (cacher.body is not None, cache_calls[:1]), (True, ["/dropdown?dark=1"]))]
+
+state_mac = p.Monitor(write=[].append, power=False, peer_config=dict(good, port=1))
+state_mac.header = ("40 · 60W", p.GREEN, None)
+state_mac.card_body = "OWN\n"
+state_mac.viewer.pills = {"MacBook Air": [("2.3", "#30d158")]}
+state_mac.viewer.bodies = {"MacBook Air": "AIR\n"}
+state_mac.viewer.failing = {"MacBook Air": time.mktime((2026, 12, 10, 9, 5, 0, 0, 0, -1))}
+seen_state = state_mac.web_state()
+results += [check("web state: the tabs in their order, a silent Mac in grey with since when, each Mac's dropdown",
+                  ([(t["key"], t["name"], t["pill"], t["silent"]) for t in seen_state["tabs"]], seen_state["bodies"], seen_state["silent"]),
+                  ([("0", "MacBook Air", [("2.3", tabs.SILENT_FILL)], True), ("this", "MacBook Pro", [("40 · 60W", p.GREEN)], False)],
+                   {"0": "AIR\n", "this": "OWN\n"}, {"0": "09:05", "this": None})),
+            check("web state: a Mac's chart page by its tab key", (state_mac.web_chart_path("this"), state_mac.web_chart_path("0"), state_mac.web_chart_path("5"), state_mac.web_chart_path("../x")),
+                  (p.CHART_PAGE, peers.chart_file("MacBook Air"), None, None)),
+            check("web state without other Macs: this Mac alone, no tabs", (lambda st: (st["tabs"], list(st["bodies"])))(linked.web_state()), ([], ["this"]))]
+
 print("%d of %d passed" % (sum(results), len(results)))

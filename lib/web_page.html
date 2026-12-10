@@ -1,0 +1,246 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Stats</title>
+<!-- The dropdown as SwiftBar's pop-over shows it (lib/web.py serves it). The cards are the images the
+     native menu shows; the tabs, rows, ⓘ explanations and the chart view are drawn here. -->
+<style>
+  :root { --bg: #ececee; --track: #e5e5ea; --raised: #ffffff; --hover: #f4f4f7; --text: #1d1d1f; --muted: #6e6e73;
+          --tip-bg: #ffffff; --tip-text: #1d1d1f; --row-hover: rgba(0, 0, 0, .06); --ring: rgba(0, 0, 0, .08); --shadow: rgba(0, 0, 0, .18); }
+  :root[data-dark="1"] { --bg: #232325; --track: #3a3a3c; --raised: #636366; --hover: #4a4a4d; --text: #f2f2f7; --muted: #98989d;
+          --tip-bg: #3a3a3c; --tip-text: #f2f2f7; --row-hover: rgba(255, 255, 255, .07); --ring: rgba(255, 255, 255, .12); --shadow: rgba(0, 0, 0, .45); }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 13px -apple-system, system-ui, sans-serif;
+               -webkit-user-select: none; user-select: none; cursor: default; }
+  ::-webkit-scrollbar { width: 0; height: 0; }   /* a page taller than the screen still scrolls, without a bar taking width */
+  .page { width: 500px; margin: 0 auto; padding: 4px 0 8px; }
+  .tabs { position: sticky; top: 0; z-index: 3; background: var(--bg); padding: 2px 0 4px; }
+  .track { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--track); }
+  .tab { flex: 1; min-width: 0; height: 26px; display: flex; align-items: center; justify-content: center; gap: 7px;
+         border-radius: 6px; color: var(--muted); white-space: nowrap; cursor: pointer;
+         transition: background .15s, color .15s, transform .15s, box-shadow .15s; }
+  .tab:hover { background: var(--hover); color: var(--text); transform: translateY(-1px); box-shadow: 0 2px 6px var(--shadow); }
+  .tab:active { transform: scale(.98); }
+  .tab.on { background: var(--raised); color: var(--text); box-shadow: 0 1px 3px var(--shadow); cursor: default; transform: none; }
+  .tab .name { overflow: hidden; text-overflow: ellipsis; }
+  .pill { display: inline-flex; gap: 1px; border-radius: 4px; overflow: hidden; flex: none; }
+  .pill span { padding: 1px 4px; font: 600 11.5px -apple-system, system-ui, sans-serif; font-variant-numeric: tabular-nums; color: #1c1c1e; }
+  .note { margin: 2px 4px 6px; font-size: 12px; }
+  .note.silent { color: #ff9f0a; } .note.waiting { color: var(--muted); }
+  .card { position: relative; width: 500px; }
+  .card img { display: block; width: 500px; }
+  .card.act { cursor: pointer; transition: transform .15s, filter .15s; }
+  .card.act:hover { transform: translateY(-1px); filter: brightness(1.05) drop-shadow(0 3px 6px var(--shadow)); }
+  .card.act:active { transform: scale(.995); }
+  .info { position: absolute; top: 6px; right: 5px; width: 26px; height: 26px; border-radius: 13px; transition: background .12s; }
+  .info:hover { background: var(--ring); }
+  .row-head { display: flex; align-items: center; gap: 8px; margin: 2px 0; padding: 5px 10px; border-radius: 7px; font-size: 13.5px;
+              cursor: pointer; transition: background .15s, transform .15s; }
+  .row-head:hover { background: var(--row-hover); transform: translateY(-1px); }
+  .row-head .grow { flex: 1; }
+  .row-head .chev { color: var(--muted); transition: transform .18s; }
+  .row.open .row-head .chev { transform: rotate(90deg); }
+  .row .kids { display: none; } .row.open .kids { display: block; animation: show .18s ease-out; }
+  .glyph { position: relative; width: 15px; height: 15px; border: 1.2px solid #8e8e93; border-radius: 50%; color: #8e8e93;
+           font: 600 10px -apple-system, system-ui, sans-serif; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; }
+  .glyph::after { content: ""; position: absolute; inset: -6px; border-radius: 50%; transition: background .12s; }
+  .glyph:hover::after { background: var(--ring); }
+  .text { margin: 3px 10px; }
+  .text.act { cursor: pointer; border-radius: 6px; padding: 4px 8px; margin: 2px 2px; transition: background .15s, transform .15s; }
+  .text.act:hover { background: var(--row-hover); transform: translateY(-1px); }
+  #tip { position: fixed; z-index: 10; max-width: 300px; padding: 9px 12px; border-radius: 10px; background: var(--tip-bg); color: var(--tip-text);
+         font-size: 12.5px; line-height: 1.45; white-space: pre-line; box-shadow: 0 8px 24px var(--shadow); pointer-events: none;
+         opacity: 0; transition: opacity .12s; }
+  #tip.on { opacity: 1; }
+  #chart { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
+  #chart.on { display: block; animation: show .18s ease-out; }
+  #chart .bar { height: 36px; display: flex; align-items: center; padding: 0 10px; }
+  #chart button { font: 13px -apple-system, system-ui, sans-serif; color: var(--text); background: var(--track); border: 0; border-radius: 7px;
+                  padding: 5px 12px; cursor: pointer; transition: background .15s, transform .15s; }
+  #chart button:hover { background: var(--hover); transform: translateY(-1px); }
+  #chart iframe { border: 0; width: 640px; height: 476px; transform-origin: 0 0; display: block; }
+  #lost { display: none; text-align: center; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  #lost.on { display: block; }
+  @keyframes show { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+</style></head>
+<body><div class="page">
+  <div id="lost">Reconnecting…</div>
+  <div class="tabs" id="tabs"><div class="track" id="track"></div></div>
+  <div id="view"></div>
+</div>
+<div id="tip"></div>
+<div id="chart"><div class="bar"><button id="back">‹ Back</button></div><iframe id="frame" title="Larger chart"></iframe></div>
+<script>
+(() => {
+  const KEY = new URLSearchParams(location.search).get("k");
+  const FIRST = /*STATE*/null;
+  const views = {};                 // Mac key -> {v, blocks, silent, waiting}
+  const open = {};                  // Mac key -> Set of open row positions
+  let state = FIRST, shown = FIRST.shown, failures = 0, tipTimer = null;
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const post = (path) => fetch(path, { method: "POST", headers: { "X-Key": KEY } }).catch(() => {});
+
+  // ----- the ⓘ explanations: only while the pointer rests on an ⓘ
+  function tipOn(target, text) {
+    clearTimeout(tipTimer);
+    tipTimer = setTimeout(() => {
+      const tip = $("tip"), box = target.getBoundingClientRect();
+      tip.textContent = text;
+      tip.style.left = "0px"; tip.style.top = "0px"; tip.classList.add("on");
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      const left = Math.max(6, Math.min(box.right - w, innerWidth - w - 6));
+      const below = box.bottom + 6, above = box.top - h - 6;
+      tip.style.left = left + "px";
+      tip.style.top = (below + h < innerHeight - 4 || above < 4 ? below : above) + "px";
+    }, 150);
+  }
+  function tipOff() { clearTimeout(tipTimer); $("tip").classList.remove("on"); }
+  function withTip(node, text) {
+    if (!text) return node;
+    node.addEventListener("mouseenter", () => tipOn(node, text));
+    node.addEventListener("mouseleave", tipOff);
+    return node;
+  }
+
+  // ----- the tabs
+  // Drawn again only when a tab changed, so a refresh never drops the pointer's hover.
+  function drawTabs() {
+    const track = $("track"), drawn = JSON.stringify([shown, state.tabs]);
+    if (track.dataset.drawn === drawn) return;
+    track.dataset.drawn = drawn;
+    $("tabs").style.display = state.tabs.length ? "" : "none";
+    track.replaceChildren(...state.tabs.map((tab) => {
+      const node = el("div", "tab" + (tab.key === shown ? " on" : ""));
+      node.append(el("span", "name", tab.name));
+      const pill = el("span", "pill");
+      for (const [text, colour] of tab.pill || []) { const part = el("span", null, text); part.style.background = colour; pill.append(part); }
+      node.append(pill);
+      node.addEventListener("click", () => choose(tab.key));
+      return node;
+    }));
+  }
+  function choose(key) {
+    if (key === shown) return;
+    shown = key; tipOff(); drawTabs(); drawView(true);
+    post("/select?mac=" + encodeURIComponent(key));
+    setTimeout(poll, 600);
+  }
+  addEventListener("keydown", (event) => {
+    if (event.key === "Escape") return closeChart();
+    if (!state.tabs.length || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    const keys = state.tabs.map((tab) => tab.key), at = keys.indexOf(shown);
+    choose(keys[(at + (event.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]);
+  });
+
+  // ----- one Mac's blocks
+  function card(block) {
+    const node = el("div", "card" + (block.act || block.chart ? " act" : ""));
+    const img = el("img"); img.src = block.src; img.style.height = block.h + "px"; img.alt = "";
+    node.append(img);
+    if (block.tip) node.append(withTip(el("span", "info"), block.tip));
+    clickable(node, block);
+    return node;
+  }
+  function text(block) {
+    const node = el("div", "text" + (block.act || block.chart ? " act" : ""), block.text);
+    if (block.color) node.style.color = block.color;
+    node.style.fontSize = block.size + "px";
+    clickable(node, block);
+    return node;
+  }
+  function clickable(node, block) {
+    if (block.chart) node.addEventListener("click", () => openChart());
+    else if (block.act) node.addEventListener("click", () => post("/act?id=" + block.act));
+  }
+  function row(block, position) {
+    const node = el("div", "row"), head = el("div", "row-head");
+    const label = el("span", null, block.text);
+    if (block.color) label.style.color = block.color;
+    head.append(label, el("span", "grow"));
+    if (block.tip) head.append(withTip(el("span", "glyph", "i"), block.tip));
+    head.append(el("span", "chev", "›"));
+    const kids = el("div", "kids");
+    kids.append(...block.kids.map(draw));
+    const set = (open[shown] ||= new Set());
+    node.classList.toggle("open", set.has(position));
+    head.addEventListener("click", () => {
+      const opened = node.classList.toggle("open");
+      opened ? set.add(position) : set.delete(position);
+    });
+    node.append(head, kids);
+    return node;
+  }
+  function draw(block, position) {
+    return block.t === "card" ? card(block) : block.t === "row" ? row(block, position) : text(block);
+  }
+  function note(view, tab) {
+    if (view && view.silent) return el("div", "note silent", tab.name + " has not answered since " + view.silent + " · its last readings below");
+    if (!view || view.waiting) return el("div", "note waiting", "Waiting for " + (tab ? tab.name : "this Mac") + "…");
+    return null;
+  }
+  // Redraw the shown Mac. Cards whose image alone changed keep their place and swap the image, so a
+  // refresh never flickers or loses the pointer's hover.
+  function drawView(fresh) {
+    const view = views[shown], tab = state.tabs.find((t) => t.key === shown);
+    const host = $("view"), blocks = (view && view.blocks) || [];
+    const top = note(view, tab);
+    const same = !fresh && host.dataset.mac === shown && host.dataset.shape === shape(blocks) && host.dataset.note === (top ? top.textContent : "");
+    if (same) {
+      const nodes = host.querySelectorAll(":scope > .card, :scope > .row, :scope > .text");
+      blocks.forEach((block, i) => {
+        if (block.t === "card") swap(nodes[i].querySelector("img"), block);
+        if (block.t === "row") {
+          const kids = block.kids.filter((b) => b.t === "card");
+          nodes[i].querySelectorAll(".kids img").forEach((img, k) => kids[k] && swap(img, kids[k]));
+        }
+      });
+      return;
+    }
+    host.dataset.mac = shown; host.dataset.shape = shape(blocks); host.dataset.note = top ? top.textContent : "";
+    host.replaceChildren(...(top ? [top] : []), ...blocks.map(draw));
+  }
+  // A card's new image, and its new height: a card grows when its Mac's readings add a line.
+  function swap(img, block) {
+    if (img.getAttribute("src") !== block.src) img.src = block.src;
+    if (img.style.height !== block.h + "px") img.style.height = block.h + "px";
+  }
+  const shape = (blocks) => blocks.map((b) => b.t + ":" + (b.text || "") + ":" + (b.tip || "").length + ":" + (b.act || "") + (b.kids ? "[" + shape(b.kids) + "]" : "")).join("|");
+
+  // ----- the larger chart, inside the pop-over
+  function openChart() {
+    tipOff();
+    const frame = $("frame"), scale = Math.min(1, (innerWidth - 4) / 640);
+    frame.style.transform = "scale(" + scale + ")";
+    frame.src = "/chart?k=" + encodeURIComponent(KEY) + "&mac=" + encodeURIComponent(shown) + "&t=" + Date.now();
+    $("chart").classList.add("on");
+  }
+  function closeChart() { $("chart").classList.remove("on"); $("frame").src = "about:blank"; }
+  $("back").addEventListener("click", closeChart);
+
+  // ----- keeping up to date while the pop-over is open
+  function take(next) {
+    for (const [key, view] of Object.entries(next.views)) {
+      views[key] = view.blocks ? view : { ...views[key], v: view.v, silent: view.silent, waiting: view.waiting };
+    }
+    for (const key of Object.keys(views)) if (!(key in next.views)) delete views[key];
+    state = next;
+    if (!state.tabs.some((tab) => tab.key === shown)) shown = state.shown;
+  }
+  async function poll() {
+    try {
+      const have = Object.entries(views).map(([key, view]) => key + ":" + view.v).join(",");
+      const answer = await fetch("/state?have=" + encodeURIComponent(have), { headers: { "X-Key": KEY } });
+      if (!answer.ok) throw new Error(answer.status);
+      take(await answer.json());
+      failures = 0; $("lost").classList.remove("on");
+      document.documentElement.dataset.dark = state.dark ? "1" : "0";
+      drawTabs(); drawView(false);
+    } catch (error) {
+      if (++failures >= 2) $("lost").classList.add("on");
+    }
+  }
+  take(FIRST);
+  document.documentElement.dataset.dark = state.dark ? "1" : "0";
+  drawTabs(); drawView(true);
+  (function loop() { setTimeout(() => poll().finally(loop), state.poll_ms || 2500); })();
+})();
+</script>
+</body></html>
