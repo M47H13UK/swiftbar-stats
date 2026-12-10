@@ -1,22 +1,22 @@
 """The other Macs' dropdowns, over Tailscale.
 
 Each Mac's monitor answers on its own Tailscale address (100.x.y.z), never on the Wi-Fi:
-  GET /dropdown?dark=1&switch=card   its dropdown as last drawn for a viewer, in the asker's appearance
-                                     and with the asker's switch style
+  GET /pill              its menu bar pill, as (text, colour) segments
+  GET /dropdown?dark=1   its pill, and its dropdown as last drawn for a viewer, in the asker's appearance
   GET /chart             its larger 48-hour chart page
 A request is answered only when it comes from a Mac in the settings and carries the shared token.
-Each ask makes the answering Mac draw its dropdown again for the next one, at most every few seconds,
-so it draws only as often as it is asked.
+Each ask for the dropdown makes the answering Mac draw it again for the next ask, at most every few
+seconds, so it draws only as often as it is asked.
 
-The menu bar number stays this Mac's; a row at the top of the dropdown switches it to another Mac
-(pressure_monitor.switch_lines). A click on that row touches a selection file, and the Mac whose
-file was touched last is shown. While another Mac is shown, this one asks it for its dropdown every
-open_poll_s while the dropdown is open, at once when it opens, and every CLOSED_POLL_S while it is
-closed; while this Mac's own is shown, it asks nothing.
+The menu bar number stays this Mac's. The dropdown starts with tabs, one per Mac, each with that Mac's
+pill (tabs.py); a click on them touches the next Mac's selection file, and the Mac whose file was
+touched last is shown. This Mac asks each other Mac for its pill, and the shown one for its dropdown
+too: every open_poll_s while the dropdown is open, at once when it opens, every CLOSED_POLL_S while
+it is closed.
 
 Settings: data/peers.json, kept out of git, written by bin/remote-setup:
   {"name": "MacBook Pro", "address": "100.x.y.z", "port": 7655, "token": "...",
-   "peers": [{"name": "MacBook Air", "address": "100.x.y.z"}]}
+   "peers": [{"name": "MacBook Air", "address": "100.x.y.z"}], "tabs": "segmented"}
 """
 
 import hmac
@@ -30,20 +30,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import tabs
+
 CONFIG_FILE = os.path.expanduser("~/Library/Application Support/SwiftBar/data/peers.json")
 PEERS_DIR = os.path.expanduser("~/Library/Application Support/SwiftBar/data/peers")
 SELECT_DIR = os.path.expanduser("~/Library/Caches/swiftbar-pressure")   # no space: SwiftBar passes a click's path as is
 DEFAULT_PORT = 7655
 TAILSCALE_RANGE = ipaddress.ip_network("100.64.0.0/10")
 BIND_RETRY_S = 30         # Tailscale can come up after the monitor: try the address again this often
-CLOSED_POLL_S = 30        # while this Mac's dropdown is closed, ask the shown Mac this often
+CLOSED_POLL_S = 30        # while this Mac's dropdown is closed, ask the other Macs this often
 FIRST_POLL_S = 1          # until the shown Mac's first dropdown arrives, ask this often
 CHART_POLL_S = 60         # fetch the shown Mac's chart page at most this often
 TIMEOUT_S = 3
 HANDLER_TIMEOUT_S = 5
 THIS_MAC = "this"         # the selection key of this Mac's own dropdown
-BACK_CLICK = "href=peers:back"   # in a drawing for another Mac: where that Mac puts its own click back to itself
-SWITCH_STYLES = ("card", "row")  # the switch beside the delay card's heading, or a row at the top
 CHART_HREF = re.compile(r"href=file://\S*/chart\.html")
 COMMAND = re.compile(r"\b(bash|shell)=")
 STREAM_SEPARATOR = "~~~"  # SwiftBar's end of one menu in the stream: never let a peer's text end ours
@@ -58,14 +58,12 @@ def load_config(path=None):
             config = json.load(f)
         peers = [{"name": str(peer["name"]), "address": str(ipaddress.ip_address(peer["address"]))}
                  for peer in config.get("peers", [])]
-        if not peers or not config["token"]:
-            return None
-        switch = config.get("switch", SWITCH_STYLES[0])
-        if switch not in SWITCH_STYLES:
+        style = config.get("tabs", tabs.STYLES[0])
+        if not peers or not config["token"] or style not in tabs.STYLES:
             return None
         return {"name": str(config["name"]), "address": str(ipaddress.ip_address(config["address"])),
                 "port": int(config.get("port", DEFAULT_PORT)), "token": str(config["token"]), "peers": peers,
-                "switch": switch}
+                "tabs": style}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -87,34 +85,47 @@ def click(key):
     return "bash=/usr/bin/touch param1=%s terminal=false" % select_file(key)
 
 
+def tab_order(config):
+    """[(selection key, name)] of every Mac, this one included, by name: each Mac's tab sits in the same
+    place on every Mac."""
+    macs = [(THIS_MAC, config["name"])] + [(str(index), peer["name"]) for index, peer in enumerate(config["peers"])]
+    return sorted(macs, key=lambda mac: mac[1].lower())
+
+
 def for_viewer(body, peer_chart):
     """A peer's dropdown as this Mac shows it: a click on its chart opens the copy of its chart page here,
-    its switch's click comes back to this Mac, and no other line of it can run a command here or end the
-    menu early."""
+    and no line of it can run a command here or end the menu early."""
     lines = [line for line in body.split("\n") if not COMMAND.search(line) and line.strip() != STREAM_SEPARATOR]
-    body = CHART_HREF.sub("href=file://" + peer_chart.replace(" ", "%20"), "\n".join(lines))
-    return body.replace(BACK_CLICK, click(THIS_MAC))
+    return CHART_HREF.sub("href=file://" + peer_chart.replace(" ", "%20"), "\n".join(lines))
+
+
+def pill_parts(value):
+    """A peer's pill as [(text, "#rrggbb")], or None when it is not one."""
+    try:
+        parts = [(str(text), str(colour)) for text, colour in value]
+    except (TypeError, ValueError):
+        return None
+    ok = parts and all(re.fullmatch(r"#[0-9a-fA-F]{6}", colour) and len(text) <= 24 for text, colour in parts)
+    return parts if ok else None
 
 
 # ----- the answering side -----
 
 class Server:
-    """Answers the other Macs on this Mac's Tailscale address. `dropdown()` returns (this Mac's dropdown as
-    last drawn for a viewer, its summary time), or None before the first drawing. `asks` counts the asks:
-    the monitor draws again when it changes, in `dark`, the appearance last asked for, with a switch back
-    to `asker` in its delay card when its `switch` style is "card". `chart_path` is its chart page."""
+    """Answers the other Macs on this Mac's Tailscale address. `pill()` returns this Mac's menu bar pill as
+    [(text, colour)]; `dropdown()` returns (its dropdown as last drawn for a viewer, its summary time), or
+    None before the first drawing. `asks` counts the asks for the dropdown: the monitor draws it again when
+    it changes, in `dark`, the appearance last asked for. `chart_path` is its chart page."""
 
-    def __init__(self, config, dropdown, chart_path, allow_any_address=False):
+    def __init__(self, config, pill, dropdown, chart_path, allow_any_address=False):
         self.config = config
+        self.pill = pill
         self.dropdown = dropdown
         self.chart_path = chart_path
         self.allowed = {peer["address"] for peer in config["peers"]}
         self.allow_any_address = allow_any_address   # for the tests, on 127.0.0.1
-        self.names = {peer["address"]: peer["name"] for peer in config["peers"]}
         self.asks = 0
         self.dark = True
-        self.switch = SWITCH_STYLES[0]               # the switch style of the Mac that asked last
-        self.asker = None                            # the name of the Mac that asked last
         self.httpd = None
 
     def bind(self):
@@ -149,18 +160,15 @@ class Server:
                 if not server.authorised(self.client_address[0], self.headers.get("Authorization")):
                     return self.reply(403)
                 url = urllib.parse.urlsplit(self.path)
+                if url.path == "/pill":
+                    return self.json({"name": server.config["name"], "pill": server.pill()})
                 if url.path == "/dropdown":
-                    query = urllib.parse.parse_qs(url.query)
-                    server.dark = query.get("dark", ["1"])[0] != "0"
-                    switch = query.get("switch", [SWITCH_STYLES[0]])[0]
-                    server.switch = switch if switch in SWITCH_STYLES else SWITCH_STYLES[0]
-                    server.asker = server.names.get(self.client_address[0])
+                    server.dark = urllib.parse.parse_qs(url.query).get("dark", ["1"])[0] != "0"
                     server.asks += 1
                     drawn = server.dropdown()
                     if drawn is None:
                         return self.reply(503)
-                    answer = {"name": server.config["name"], "body": drawn[0], "chart_at": drawn[1]}
-                    return self.reply(200, json.dumps(answer).encode(), "application/json")
+                    return self.json({"name": server.config["name"], "pill": server.pill(), "body": drawn[0], "chart_at": drawn[1]})
                 if url.path == "/chart":
                     try:
                         with open(server.chart_path, "rb") as f:
@@ -168,6 +176,9 @@ class Server:
                     except OSError:
                         return self.reply(404)
                 return self.reply(404)
+
+            def json(self, answer):
+                self.reply(200, json.dumps(answer).encode(), "application/json")
 
             def reply(self, status, body=b"", kind="text/plain"):
                 self.send_response(status)
@@ -185,8 +196,8 @@ class Server:
 # ----- the viewing side -----
 
 class Viewer:
-    """Which Mac the dropdown shows, and that Mac's latest dropdown. Runs in its own thread; the main loop
-    only reads `shown`, `body` and `failing_since`."""
+    """Which Mac the dropdown shows, the shown Mac's latest dropdown and every other Mac's pill. Runs in its
+    own thread; the main loop and the worker only read `shown`, `body`, `pills` and `failing`."""
 
     def __init__(self, config, dropdown_open, dark, open_poll_s, clock=time.time, fetch=None):
         self.config = config
@@ -197,10 +208,16 @@ class Viewer:
         self.fetch = fetch or self._fetch      # (peer, path) -> bytes
         self.shown = None                      # the peer shown, or None for this Mac
         self.body = None                       # its dropdown, rewritten for this Mac
-        self.failing_since = None              # wall time of the first failed ask since the last answer
+        self.pills = {}                        # peer name -> its last pill
+        self.failing = {}                      # peer name -> wall time of its first failed ask since its last answer
         self.asked_at = float("-inf")
         self.was_open = False
         self.chart = None                      # (summary time, wall time) of the chart page fetched last
+
+    @property
+    def failing_since(self):
+        """When the shown Mac stopped answering, or None."""
+        return self.failing.get(self.shown["name"]) if self.shown else None
 
     def run(self):
         while True:
@@ -213,26 +230,38 @@ class Viewer:
     def step(self):
         shown = self.selected()
         if shown != self.shown:
-            self.shown, self.body, self.failing_since, self.asked_at, self.chart = shown, None, None, float("-inf"), None
-        if shown is None:
-            return
+            self.shown, self.body, self.asked_at, self.chart = shown, None, float("-inf"), None
         now, is_open = self.clock(), self.dropdown_open()
         opened, self.was_open = is_open and not self.was_open, is_open
-        interval = FIRST_POLL_S if self.body is None else self.open_poll_s if is_open else CLOSED_POLL_S
+        first = shown is not None and self.body is None and shown["name"] not in self.failing
+        interval = FIRST_POLL_S if first else self.open_poll_s if is_open else CLOSED_POLL_S
         if now - self.asked_at < interval and not opened:
             return
         self.asked_at = now
+        for peer in self.config["peers"]:
+            if first and peer != shown:
+                continue                         # the shown Mac's first dropdown goes before the others' pills
+            self.ask(peer, peer == shown, now)
+
+    def ask(self, peer, whole, now):
+        """Ask one Mac for its pill, and with `whole` for its dropdown too."""
+        name = peer["name"]
         try:
-            answer = json.loads(self.fetch(shown, "/dropdown?dark=%d&switch=%s" % (1 if self.dark() else 0, self.config["switch"])))
-            self.body = for_viewer(answer["body"], chart_file(shown["name"]))
-            self.failing_since = None
-            self.save_chart(shown, answer.get("chart_at"), now)
+            if whole:
+                answer = json.loads(self.fetch(peer, "/dropdown?dark=%d" % (1 if self.dark() else 0)))
+                self.body = for_viewer(answer["body"], chart_file(name))
+                self.save_chart(peer, answer.get("chart_at"), now)
+            else:
+                answer = json.loads(self.fetch(peer, "/pill"))
+            parts = pill_parts(answer.get("pill"))
+            if parts:
+                self.pills[name] = parts
+            self.failing.pop(name, None)
         except urllib.error.HTTPError as error:
-            if error.code != 503 and self.failing_since is None:   # 503: it is drawing its first dropdown
-                self.failing_since = now
+            if error.code != 503:                # 503: it is drawing its first dropdown
+                self.failing.setdefault(name, now)
         except (OSError, ValueError, KeyError, TypeError):
-            if self.failing_since is None:
-                self.failing_since = now
+            self.failing.setdefault(name, now)
 
     def save_chart(self, peer, chart_at, now):
         """Keep a copy of the shown Mac's chart page for its chart's click: again when its summary changed,

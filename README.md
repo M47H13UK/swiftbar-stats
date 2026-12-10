@@ -23,7 +23,7 @@ The repo must live at that path. If SwiftBar already made the folder, move it as
 
 ## See another Mac's stats
 
-With [Tailscale](https://tailscale.com) on each Mac, the dropdown can show another Mac's dropdown instead of this one's, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's. The switch sits beside the delay card's heading ("Show MacBook Pro", the whole card is its button), or with `"switch": "row"` in `data/peers.json`, in a row at the top; with more than one other Mac, always a row with a submenu.
+With [Tailscale](https://tailscale.com) on each Mac, the dropdown starts with tabs, one per Mac, each with a copy of that Mac's menu bar pill, and shows the chosen Mac's whole dropdown, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's. A menu row takes one click, so a click on the tabs shows the next Mac; with two Macs, the other one. `"tabs"` in `data/peers.json` picks their look: `segmented`, `underline` or `pills`.
 
 ```sh
 bin/remote-setup                    # the first Mac: prints a token
@@ -35,7 +35,7 @@ bin/remote-setup                    # the first Mac again, so it learns the othe
 - Each Mac answers only on its Tailscale address, never on the Wi-Fi, and only to the Macs in `data/peers.json` that send its token. That file is kept out of git.
 - A Mac that sleeps, or waits at the login screen after a restart, does not answer: the row says since when, and its last dropdown stays.
 - Tailscale signs a Mac out after 180 days unless you turn that off: in its admin console, Machines, each Mac's menu, Disable key expiry.
-- While another Mac is shown, this one asks it every 5 s with the dropdown open and every 30 s with it closed; the shown Mac draws its cards every 5 s while asked. Nothing is asked while this Mac's own dropdown is shown.
+- This Mac asks every other Mac for its pill, and the shown one for its dropdown too: every 5 s with the dropdown open, every 30 s with it closed. The shown Mac draws its cards once per ask, at most every 4 s; a pill alone costs it no drawing.
 
 ## Tests
 

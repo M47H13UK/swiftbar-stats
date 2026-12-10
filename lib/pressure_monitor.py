@@ -24,8 +24,9 @@ Threads: the main loop ticks once a second and only reads counters and writes to
 that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
 history files, the 48-hour summary and chart, and the question to the window server.
 
-Other Macs = with data/peers.json (bin/remote-setup), a row at the top of the dropdown shows another Mac's
-         dropdown instead of this one's, over Tailscale (lib/peers.py). The menu bar stays this Mac's.
+Other Macs = with data/peers.json (bin/remote-setup), tabs at the top of the dropdown, one per Mac with its
+         menu bar pill (lib/tabs.py), show another Mac's dropdown instead of this one's, over Tailscale
+         (lib/peers.py). The menu bar stays this Mac's.
 """
 
 import collections
@@ -49,6 +50,7 @@ import cores  # noqa: E402
 import peers  # noqa: E402
 import pill  # noqa: E402
 import pressure_history as history  # noqa: E402
+import tabs  # noqa: E402
 
 TICK_S = 1               # the main loop's timer; how late it fires is one of the two delay measurements
 SAMPLE_S = 5             # readings, history rows and dropdown refreshes
@@ -112,7 +114,6 @@ ACTIVITY_MONITOR = "bash=/usr/bin/open param1=-b param2=com.apple.ActivityMonito
 STREAM_SEPARATOR = b"~~~\n"        # SwiftBar shows what came before it (trailing-separator mode)
 MENU_WINDOW_LAYER = 101            # kCGPopUpMenuWindowLevel
 MENU_WINDOWS_FRESH_S = 3
-SWITCH_COLOR = "#007aff,#0a84ff"   # macOS's link blue: the switch beside the delay heading is a control
 CARDS_CLOSED_S = 15      # the cards are redrawn every SAMPLE_S while the dropdown is open, this often while it is closed
 PEER_DRAW_MIN_S = SAMPLE_S - 1   # another Mac's ask is drawn for at most this often: one drawing per ask at its 5 s
 
@@ -971,30 +972,10 @@ def freeze_card(conditions):
     return lines, [(row["name"], row["rate"] / top if top else 0, label(row), rgb(colour(row))) for row in rated]
 
 
-def switch_beside(label, click):
-    """The switch drawn beside the delay card's heading: its click is the card's, so the whole card is the button."""
-    atlas = pill.load_atlas()
-    if atlas is None:
-        return []
-    size = (math.ceil(cards._width(label, atlas["head"]) / cards.SCALE), atlas["head"]["height"] // cards.SCALE)
-    return [drawing_line("@switch", size, " beside=true " + click)]
-
-
-def switch_lines(config, shown, failing_since):
-    """The row at the top of the dropdown that switches Macs: one click with one other Mac, a submenu with
-    more. While another Mac is shown it names that Mac, and in orange since when it has not answered."""
-    touch = peers.click
-
-    others = config["peers"]
-    if shown is None:
-        if len(others) == 1:
-            return ["Show %s ⇄ | size=13 %s %s" % (others[0]["name"], TEXT, touch("0"))]
-        return ["Show another Mac | size=13 %s" % TEXT] + [
-            "--%s | %s %s" % (peer["name"], TEXT, touch(str(index))) for index, peer in enumerate(others)]
-    if failing_since is None:
-        return ["Showing %s · back to %s ⇄ | size=13 %s %s" % (shown["name"], config["name"], TEXT, touch(peers.THIS_MAC))]
-    return ["Showing %s · no answer since %s · back to %s ⇄ | size=13 color=%s %s" % (
-        shown["name"], time.strftime("%H:%M", time.localtime(failing_since)), config["name"], ORANGE, touch(peers.THIS_MAC))]
+def silent_line(name, since):
+    """The row under the tabs while the shown Mac does not answer: since when; its last dropdown follows."""
+    return "%s has not answered since %s · its last readings below | size=12 color=%s" % (
+        name, time.strftime("%H:%M", time.localtime(since)), ORANGE)
 
 
 def lines_for_peer(lines):
@@ -1082,7 +1063,9 @@ class Monitor:
         config = peer_config or peers.load_config()
         self.peer_config = config
         self.peer_body = None                              # (the dropdown drawn for a peer, its summary time)
-        self.server = peers.Server(config, self.drawn_for_peer, CHART_PAGE) if config else None
+        self.server = peers.Server(config, self.own_pill, self.drawn_for_peer, CHART_PAGE) if config else None
+        self.tabs_line = None                              # the tabs as a SwiftBar line, drawn by the worker
+        self.tabs_key = None                               # what they were drawn from
         self.viewer = peers.Viewer(config, lambda: self.dropdown_open(awake_seconds()), lambda: self.dark, SAMPLE_S) if config else None
 
     # ----- main loop -----
@@ -1184,16 +1167,14 @@ class Monitor:
     def draw_cards(self, now, now_up, dark):
         """Draw the dropdown as cards (cards.py) for the main loop to send. Runs in the worker."""
         self.draw_freeze_card(dark)
-        switch = self.own_switch()
-        drawn = cards.assemble(self.body_lines(now, now_up, switch), self.drawers(now, switch), dark)
+        drawn = cards.assemble(self.body_lines(now, now_up), self.drawers(now), dark)
         if drawn is not None:
             self.card_body = "\n".join(drawn) + "\n"
             self.card_version += 1
 
     def draw_peer_cards(self, now, now_up, dark):
         """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the worker."""
-        switch = self.peer_switch()
-        drawn = cards.assemble(lines_for_peer(self.body_lines(now, now_up, switch)), self.drawers(now, switch), dark)
+        drawn = cards.assemble(lines_for_peer(self.body_lines(now, now_up)), self.drawers(now), dark)
         if drawn is not None:
             report = self.report
             self.peer_body = ("\n".join(drawn) + "\n", report.get("computed_at") if report else None)
@@ -1201,23 +1182,6 @@ class Monitor:
     def drawn_for_peer(self):
         """What the server sends a peer: the latest drawing, or None before the first."""
         return self.peer_body
-
-    def own_switch(self):
-        """(label, click) of the switch in this Mac's own delay card: with the card style and one other Mac."""
-        config = self.peer_config
-        if not config or config["switch"] != "card" or len(config["peers"]) != 1:
-            return None
-        return ("Show %s" % config["peers"][0]["name"], peers.click("0"))
-
-    def peer_switch(self):
-        """(label, click) of the switch in the delay card drawn for the Mac that asked, when that Mac uses the
-        card style: back to that Mac. The click is a placeholder that the asking Mac replaces with its own
-        (peers.for_viewer)."""
-        server = self.server
-        if not server or server.switch != "card" or not server.asker:
-            return None
-        asker = server.asker
-        return ("Back to %s" % asker, peers.BACK_CLICK)
 
     def draw_freeze_card(self, dark):
         """Draw the freeze card when the summary or the appearance changed. Runs in the worker."""
@@ -1231,12 +1195,9 @@ class Monitor:
         self.freeze_image = cards.render(lines, {"@freezes": ((1,), lambda view, dark: bars.rows(view, rows, atlas["note"], dark))}, dark, atlas)
         self.freeze_key = key
 
-    def drawers(self, now, switch=None):
+    def drawers(self, now):
         """{name: (key, draw(view, dark))} for the drawings in the cards; a key changes when the drawing does."""
         drawers = {}
-        if switch:
-            label = switch[0]
-            drawers["@switch"] = ((label,), lambda view, dark: view.text(0, 0, label, cards._colour(SWITCH_COLOR, dark)))
         if self.power and self.samples:
             latest = self.samples[-1]
             flow = power_flow(latest.get("w"), self.battery, latest.get("mw"))
@@ -1267,6 +1228,37 @@ class Monitor:
             drawers["@power"] = ((report["computed_at"],), lambda view, dark: chart.draw_power(view, timeline, dark))
         return drawers
 
+    def own_pill(self):
+        """This Mac's menu bar pill as [(text, colour)] segments: what its tab shows on every Mac."""
+        header = self.header
+        if header is None:
+            return None
+        text, colour, disk = header
+        return [(text, colour)] + ([disk] if disk else [])
+
+    def draw_tabs(self):
+        """Draw the tabs again when what they show changed. Runs in the worker; the main loop sends them."""
+        viewer, config = self.viewer, self.peer_config
+        order = peers.tab_order(config)
+        shown_key = peers.THIS_MAC if viewer.shown is None else str(config["peers"].index(viewer.shown))
+        own = self.own_pill()
+        pills = []
+        for key, name in order:
+            parts = own if key == peers.THIS_MAC else viewer.pills.get(name)
+            if key != peers.THIS_MAC and (parts is None or name in viewer.failing):
+                parts = [(parts[0][0] if parts else "·", tabs.SILENT_FILL)]   # no answer: its last load, in grey
+            pills.append((name, parts or [("·", tabs.SILENT_FILL)]))
+        selected = [key for key, _ in order].index(shown_key)
+        key = (tuple((name, tuple(parts)) for name, parts in pills), selected, self.dark, config["tabs"])
+        if key == self.tabs_key:
+            return
+        drawn = tabs.draw(pills, selected, self.dark, config["tabs"])
+        if drawn is None:
+            return
+        following = order[(selected + 1) % len(order)][0]
+        self.tabs_line = "| image=%s width=%d height=%d %s" % (drawn + (peers.click(following),))
+        self.tabs_key = key
+
     def disk_text(self):
         """The disk's part of the RAM card's heading, ("Disk 33 GB free", colour), or None before a reading."""
         return None if self.disk is None else ("Disk %s free" % fmt_gb(self.disk[0]), disk_color(self.disk[0]))
@@ -1296,8 +1288,7 @@ class Monitor:
         return [{"label": "", "values": [gpu] * gpu_cores, "color": core_chart.GPU_COLOR,
                  "width": core_chart.GPU_COLUMN_W, "cluster": gpu_cores}]
 
-    def body_lines(self, now, now_up, switch=None):
-        """The dropdown's lines; `switch` = (label, click) puts the switch between Macs beside the delay's heading."""
+    def body_lines(self, now, now_up):
         samples, latest = self.samples, self.samples[-1]
         load1, load5, load15 = os.getloadavg()
         load1 = latest["load"]
@@ -1312,8 +1303,7 @@ class Monitor:
         window = now_up - DELAY_WINDOW_S
         timer = max([seconds for up, seconds in tuple(self.lateness) if up > window], default=0.0)   # a copy: the worker reads this too
         probe = worst_delay((), tuple(self.probes), self.probe_started, now_up, window)
-        delay = delay_lines(samples, now, max(timer, probe), timer, probe)
-        lines += delay[:1] + (switch_beside(*switch) if switch else []) + delay[1:]
+        lines += delay_lines(samples, now, max(timer, probe), timer, probe)
 
         # CPU load: the menu bar number, then the chip's temperature where the SMC has it
         lines.append("---")
@@ -1423,22 +1413,20 @@ class Monitor:
         self.bytes_out += len(block) + len(STREAM_SEPARATOR)
 
     def dropdown(self):
-        """The dropdown to send: this Mac's, or with other Macs set up, this Mac's or the shown Mac's, with the
-        switch between them: beside the delay card's heading (the card style, drawn into the cards), or a row
-        at the top (the row style). The card style adds a row only while the shown Mac has no dropdown to
-        show or stopped answering: since when, and the way back."""
+        """The dropdown to send: this Mac's, or with other Macs set up, the tabs over this Mac's or the shown
+        Mac's; while the shown Mac does not answer, a row says since when above its last dropdown."""
         viewer = self.viewer
         if viewer is None:
             return self.body
         shown, body, failing_since = viewer.shown, viewer.body, viewer.failing_since   # one read each: the viewer writes them
-        card = self.own_switch() is not None
-        row = not card or (shown is not None and (body is None or failing_since is not None))
-        rows = "\n".join(switch_lines(self.peer_config, shown, failing_since)) + "\n" if row else ""
+        top = (self.tabs_line or "%s | size=13 %s" % (" · ".join(name for _, name in peers.tab_order(self.peer_config)), TEXT)) + "\n"
         if shown is None:
-            return rows + self.body
+            return top + self.body
+        if failing_since is not None:
+            top += silent_line(shown["name"], failing_since) + "\n"
         if body is None:
-            return rows + "%s %s… | size=12 %s\n" % ("Waiting for" if failing_since is None else "No answer yet from", shown["name"], MUTED)
-        return rows + body
+            return top + "Waiting for %s… | size=12 %s\n" % (shown["name"], MUTED)
+        return top + body
 
     def dropdown_open(self, now_up):
         count, counted_up = self.menu_windows
@@ -1530,6 +1518,8 @@ class Monitor:
                 if now_up - cards_drawn >= (SAMPLE_S if looking_here else CARDS_CLOSED_S):
                     self.draw_cards(now, now_up, self.dark)
                     cards_drawn = now_up
+                if self.viewer:
+                    self.draw_tabs()
                 if self.server and self.server.asks != peer_asks_drawn and now_up - peer_cards_drawn >= PEER_DRAW_MIN_S:
                     peer_asks_drawn = self.server.asks
                     self.draw_peer_cards(now, now_up, self.server.dark)
