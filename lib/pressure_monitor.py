@@ -647,8 +647,8 @@ def temp_line(celsius, heat):
 
 
 def fan_line(fans):
-    """The dropdown's first line on a Mac with fans: the faster fan's share of its top speed, then each
-    fan's speed. The temperature line carries the heat. None on a Mac without fans."""
+    """The CPU card's line under the temperature on a Mac with fans: the faster fan's share of its top
+    speed, then each fan's speed. The temperature line carries the heat. None on a Mac without fans."""
     if not fans:
         return None
     percent = round(max(rpm / top for rpm, top in fans) * 100)   # the colour follows the figure shown
@@ -659,7 +659,7 @@ def fan_line(fans):
     else:
         text = "Fans %d%% of top speed · %s" % (percent, " · ".join(
             "fan %d %s rpm" % (i, "{:,}".format(round(rpm))) for i, (rpm, _) in enumerate(fans, 1)))
-    return "%s | color=%s size=13" % (text, fan_color(percent / 100))
+    return "%s | color=%s size=12" % (text, fan_color(percent / 100))
 
 
 def fmt_watts(watts):
@@ -1249,10 +1249,10 @@ class Monitor:
                 parts = [(parts[0][0] if parts else "·", tabs.SILENT_FILL)]   # no answer: its last load, in grey
             pills.append((name, parts or [("·", tabs.SILENT_FILL)]))
         selected = [key for key, _ in order].index(shown_key)
-        key = (tuple((name, tuple(parts)) for name, parts in pills), selected, self.dark, config["tabs"])
+        key = (tuple((name, tuple(parts)) for name, parts in pills), selected, self.dark)
         if key == self.tabs_key:
             return
-        drawn = tabs.draw(pills, selected, self.dark, config["tabs"])
+        drawn = tabs.draw(pills, selected, self.dark)
         if drawn is None:
             return
         following = order[(selected + 1) % len(order)][0]
@@ -1294,10 +1294,7 @@ class Monitor:
         load1 = latest["load"]
         lines = []
 
-        # Fans and heat, on a Mac that has fans: one line at the top
         fans = fan_line(self.fans)
-        if fans:
-            lines += [fans + tip(FANS_TIP), "---"]
 
         # Delay: what the menu bar colour shows
         window = now_up - DELAY_WINDOW_S
@@ -1305,7 +1302,8 @@ class Monitor:
         probe = worst_delay((), tuple(self.probes), self.probe_started, now_up, window)
         lines += delay_lines(samples, now, max(timer, probe), timer, probe)
 
-        # CPU load: the menu bar number, then the chip's temperature where the SMC has it
+        # CPU load: the menu bar number, then the chip's temperature where the SMC has it and the fans where
+        # the Mac has them (one card for the heat: the tabs above took the height of a card of its own)
         lines.append("---")
         peak = max(s["load"] for s in samples)
         top = max(self.cores, peak)
@@ -1313,10 +1311,12 @@ class Monitor:
         cpu_w = latest.get("cw")
         lines.append("CPU load %s · %.1f× cores · ≈%d waiting%s | color=%s size=13%s" % (
             fmt_load(load1), load1 / self.cores, max(0, round(load1 - self.cores)), "" if cpu_w is None else " · " + fmt_watts(cpu_w),
-            colour, tip(CPU_TIP % (self.cores, self.cores))))
+            colour, tip(CPU_TIP % (self.cores, self.cores) + ("\n\n" + FANS_TIP if fans else ""))))
         temp = temp_line(self.temp, self.heat)
         if temp:
             lines.append(temp)
+        if fans:
+            lines.append(fans)
         atlas = pill.load_atlas()
         groups = self.core_column_groups()
         columns = core_chart.columns_size(groups, atlas["small"]) if groups and atlas else None

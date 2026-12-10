@@ -1,8 +1,9 @@
 """The tabs at the top of the dropdown, one per Mac: its name and a copy of its menu bar pill.
 
-A menu row is one image with one click, so the tabs are drawn side by side into one image, and a click
-on it shows the next Mac (with two Macs, the other one). STYLES are the looks to choose from; each tab's
-pill is the same pill the Mac shows in its own menu bar, drawn from the same glyph atlas (pill.py).
+A menu row is one image with one click, so the tabs are drawn side by side into one image, a segmented
+control, and a click on it shows the next Mac (with two Macs, the other one). Each tab's pill is the same
+pill the Mac shows in its own menu bar, drawn from the same glyph atlas (pill.py). The strip is as short
+as a pill allows: the 14-inch Pro's dropdown has about 28 pt to spare (AGENTS.md).
 """
 
 import math
@@ -11,19 +12,19 @@ import cards
 import chart
 import pill
 
-STYLES = ("segmented", "underline", "pills")
 WIDTH = cards.WIDTH                    # pt: as wide as the cards
 SCALE = chart.SCALE
 NAME_GAP = 6 * SCALE                   # px between a tab's name and its pill
 SILENT_FILL = "#8e8e93"                # a Mac that does not answer: its pill in grey
 COLOURS = {
-    True: {"track": (58, 58, 60), "raised": (99, 99, 102), "text": (242, 242, 247), "muted": (152, 152, 157), "accent": (10, 132, 255)},
-    False: {"track": (229, 229, 234), "raised": (255, 255, 255), "text": (29, 29, 31), "muted": (110, 110, 115), "accent": (0, 122, 255)},
+    True: {"track": (58, 58, 60), "raised": (99, 99, 102), "text": (242, 242, 247), "muted": (152, 152, 157)},
+    False: {"track": (229, 229, 234), "raised": (255, 255, 255), "text": (29, 29, 31), "muted": (110, 110, 115)},
 }
-HEIGHTS = {"segmented": 28, "underline": 26, "pills": 24}   # pt
+HEIGHT = 22                            # pt: the track; the chosen tab is raised 2 pt inside it, the pill 1 pt inside that
+INSET = 2                              # pt
 
 
-def draw(tabs, selected, dark, style):
+def draw(tabs, selected, dark):
     """(base64 PNG, width pt, height pt) of the tabs, or None without the glyph atlas.
 
     `tabs` = [(name, pill parts)] in order, parts as pill.render_segments takes them: [(text, "#rrggbb")].
@@ -31,35 +32,22 @@ def draw(tabs, selected, dark, style):
     atlas = pill.load_atlas()
     if atlas is None or not tabs:
         return None
-    colours, height = COLOURS[dark], HEIGHTS[style] * SCALE
+    colours, height, inset = COLOURS[dark], HEIGHT * SCALE, INSET * SCALE
     canvas = chart.Canvas(WIDTH * SCALE, height, atlas["text"])
-    slot = canvas.width / len(tabs)
-    name_font = atlas["note"] if style == "pills" else atlas["text"]
-    if style == "segmented":
-        _round_rect(canvas, 0, 2 * SCALE, canvas.width, height - 2 * SCALE, 8 * SCALE, colours["track"])
+    _round_rect(canvas, 0, 0, canvas.width, height, 7 * SCALE, colours["track"])
+    slot, font = canvas.width / len(tabs), atlas["text"]
     for index, (name, parts) in enumerate(tabs):
         left, right = round(index * slot), round((index + 1) * slot)
-        chosen = index == selected
-        label = _fit_name(canvas, name, parts, name_font, atlas, right - left - 16 * SCALE)
-        width = _content_width(canvas, label, parts, name_font, atlas)
-        x = left + (right - left - width) // 2
-        name_colour = colours["text"] if chosen else colours["muted"]
-        under = None
-        if style == "segmented" and chosen:
+        under = colours["track"]
+        if index == selected:
             under = colours["raised"]
-            _round_rect(canvas, left + 2 * SCALE, 4 * SCALE, right - 2 * SCALE, height - 4 * SCALE, 6 * SCALE, under, colours["track"])
-        elif style == "segmented":
-            under = colours["track"]
-        elif style == "pills" and chosen:
-            pad = 5 * SCALE
-            _ring(canvas, x - pad, 1 * SCALE, x + width + pad, height - 1 * SCALE, 6 * SCALE, colours["accent"], 2 * SCALE)
-        name_y = (height - name_font["height"]) // 2
+            _round_rect(canvas, left + inset, inset, right - inset, height - inset, 5 * SCALE, under, colours["track"])
+        label = _fit_name(canvas, name, parts, font, atlas, right - left - 16 * SCALE)
+        x = left + (right - left - _content_width(canvas, label, parts, font, atlas)) // 2
         if label:
-            canvas.text(x, name_y, label, name_colour, name_font, under)
-            x += canvas.text_width(label, name_font) + NAME_GAP
+            canvas.text(x, (height - font["height"]) // 2, label, colours["text" if index == selected else "muted"], font, under)
+            x += canvas.text_width(label, font) + NAME_GAP
         _pill(canvas, x, (height - atlas["height"]) // 2, parts, atlas, under)
-        if style == "underline" and chosen:
-            canvas.fill(left + 12 * SCALE, height - 3 * SCALE, right - 12 * SCALE, height - 1 * SCALE, colours["accent"] + (255,))
     return canvas.png_base64(), WIDTH, height // SCALE
 
 
@@ -119,18 +107,3 @@ def _round_corners(canvas, x0, y0, x1, y1, radius, under=None):
                 else:
                     mixed = tuple(round(c * cover + u * (1 - cover)) for c, u in zip(inside, under))
                     canvas.pixels[offset:offset + 4] = bytes(mixed + (255,))
-
-
-def _ring(canvas, x0, y0, x1, y1, radius, rgb, stroke):
-    """A rounded outline `stroke` px thick, on a transparent canvas."""
-    for y in range(max(0, y0), min(canvas.height, y1)):
-        for x in range(max(0, x0), min(canvas.width, x1)):
-            cx = min(max(x + 0.5, x0 + radius), x1 - radius)
-            cy = min(max(y + 0.5, y0 + radius), y1 - radius)
-            distance = math.hypot(x + 0.5 - cx, y + 0.5 - cy)
-            outer = min(1.0, max(0.0, radius + 0.5 - distance))
-            inner = min(1.0, max(0.0, radius - stroke + 0.5 - distance))
-            alpha = outer - inner
-            if alpha > 0:
-                offset = (y * canvas.width + x) * 4
-                canvas.pixels[offset:offset + 4] = bytes(rgb + (round(255 * alpha),))

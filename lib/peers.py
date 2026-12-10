@@ -16,7 +16,7 @@ it is closed.
 
 Settings: data/peers.json, kept out of git, written by bin/remote-setup:
   {"name": "MacBook Pro", "address": "100.x.y.z", "port": 7655, "token": "...",
-   "peers": [{"name": "MacBook Air", "address": "100.x.y.z"}], "tabs": "segmented"}
+   "peers": [{"name": "MacBook Air", "address": "100.x.y.z"}]}
 """
 
 import hmac
@@ -29,8 +29,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-
-import tabs
 
 CONFIG_FILE = os.path.expanduser("~/Library/Application Support/SwiftBar/data/peers.json")
 PEERS_DIR = os.path.expanduser("~/Library/Application Support/SwiftBar/data/peers")
@@ -58,12 +56,10 @@ def load_config(path=None):
             config = json.load(f)
         peers = [{"name": str(peer["name"]), "address": str(ipaddress.ip_address(peer["address"]))}
                  for peer in config.get("peers", [])]
-        style = config.get("tabs", tabs.STYLES[0])
-        if not peers or not config["token"] or style not in tabs.STYLES:
+        if not peers or not config["token"]:
             return None
         return {"name": str(config["name"]), "address": str(ipaddress.ip_address(config["address"])),
-                "port": int(config.get("port", DEFAULT_PORT)), "token": str(config["token"]), "peers": peers,
-                "tabs": style}
+                "port": int(config.get("port", DEFAULT_PORT)), "token": str(config["token"]), "peers": peers}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

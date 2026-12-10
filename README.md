@@ -23,7 +23,7 @@ The repo must live at that path. If SwiftBar already made the folder, move it as
 
 ## See another Mac's stats
 
-With [Tailscale](https://tailscale.com) on each Mac, the dropdown starts with tabs, one per Mac, each with a copy of that Mac's menu bar pill, and shows the chosen Mac's whole dropdown, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's. A menu row takes one click, so a click on the tabs shows the next Mac; with two Macs, the other one. `"tabs"` in `data/peers.json` picks their look: `segmented`, `underline` or `pills`.
+With [Tailscale](https://tailscale.com) on each Mac, the dropdown starts with tabs, one per Mac, each with a copy of that Mac's menu bar pill, and shows the chosen Mac's whole dropdown, from anywhere: the Macs need not share a network. The menu bar number stays this Mac's. A menu row takes one click, so a click on the tabs shows the next Mac; with two Macs, the other one.
 
 ```sh
 bin/remote-setup                    # the first Mac: prints a token

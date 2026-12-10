@@ -306,8 +306,8 @@ results += [check("M5 Pro layout: Super first, numbered after the Performance co
             check("watts format", [p.fmt_watts(0.14), p.fmt_watts(9.94), p.fmt_watts(53.04)], ["0.1 W", "9.9 W", "53 W"]),
             check("fan line: the faster fan's share of its top speed, then each fan's speed; no heat", [
                 p.fan_line([(4307.0, 7826.0), (4658.0, 7826.0)]), p.fan_line([(1500.0, 7826.0)]), p.fan_line([(6400.0, 7826.0)])],
-                  ["Fans 60%% of top speed · fan 1 4,307 rpm · fan 2 4,658 rpm | color=%s size=13" % p.ORANGE, "Fan 19%% of top speed · 1,500 rpm | color=%s size=13" % p.GREEN,
-                   "Fan 82%% of top speed · 6,400 rpm | color=%s size=13" % p.RED]),
+                  ["Fans 60%% of top speed · fan 1 4,307 rpm · fan 2 4,658 rpm | color=%s size=12" % p.ORANGE, "Fan 19%% of top speed · 1,500 rpm | color=%s size=12" % p.GREEN,
+                   "Fan 82%% of top speed · 6,400 rpm | color=%s size=12" % p.RED]),
             check("temperature line: says when the heat slows the CPU", [" · CPU slowed by heat |" in p.temp_line(70.0, heat) for heat in (0, 1, 2, 3, None)], [False, False, True, True, False]),
             check("temperature line: green under 85% of the throttle point, orange to 95%, red from there", [
                 (line.split(" | ")[0], line.split("color=")[1].split()[0]) for line in (p.temp_line(c, 0) for c in (62.3, 92.9, 93.6, 103.9, 104.6, 121.0))],
@@ -318,7 +318,7 @@ results += [check("M5 Pro layout: Super first, numbered after the Performance co
                 p.temp_line(70.0, 2).split("color=")[1].split()[0], p.temp_line(70.0, 3).split("color=")[1].split()[0], p.temp_line(104.6, 2).split("color=")[1].split()[0],
                 p.temp_line(70.0, None).split("color=")[1].split()[0], p.temp_line(None, 3)], [p.ORANGE, p.RED, p.RED, p.GREEN, None]),
             check("fan line: stopped fans, no fans, unknown fans", [p.fan_line([(0.0, 7826.0), (0.0, 7826.0)]), p.fan_line([]), p.fan_line(None)],
-                  ["Fans off | color=%s size=13" % p.GREEN, None, None])]
+                  ["Fans off | color=%s size=12" % p.GREEN, None, None])]
 
 def wait_for(condition):
     for _ in range(100):
@@ -373,9 +373,14 @@ p.thermal_state = real_thermal_state
 lines = fanned.body_lines(time.time(), up)                            # the sections the cards are drawn from
 cpu_at = next(i for i, line in enumerate(lines) if line.startswith("CPU load "))
 gpu_at = next(i for i, line in enumerate(lines) if line.startswith("GPU "))
-results += [check("with fans: the fans open the dropdown, without the heat", untip(lines[0]), "Fans 60%% of top speed · fan 1 4,307 rpm · fan 2 4,658 rpm | color=%s size=13" % p.ORANGE),
+fans_at = next(i for i, line in enumerate(lines) if line.startswith("Fans "))
+results += [check("with fans: in the CPU card under its heading (and the temperature), without the heat; Delay opens the dropdown",
+                  (untip(lines[fans_at]), cpu_at < fans_at <= cpu_at + 2, "---" not in lines[cpu_at:fans_at], lines[0].startswith("Delay ")),
+                  ("Fans 60%% of top speed · fan 1 4,307 rpm · fan 2 4,658 rpm | color=%s size=12" % p.ORANGE, True, True, True)),
+            check("the CPU heading's tip explains the fans too, only when there are fans",
+                  ("Fans: how hard" in lines[cpu_at], any("Fans: how hard" in line for line in fanless.body_lines(time.time(), up))), (True, False)),
             check("CPU heading ends with Apple's CPU watts", untip(lines[cpu_at]).split(" | ")[0].endswith(" waiting · 53 W"), True),
-            check("under the CPU load line: the columns, busy cores, the watts plot", (lines[cpu_at + 1].startswith("| image=@cores "), lines[cpu_at + 2], lines[cpu_at + 3].startswith("| image=@watts ")),
+            check("under the fans: the columns, busy cores, the watts plot", (lines[fans_at + 1].startswith("| image=@cores "), lines[fans_at + 2], lines[fans_at + 3].startswith("| image=@watts ")),
                   (True, "10 of 18 cores busy (over half the time) | size=12 %s" % p.TEXT, True)),
             check("GPU section: watts in the heading, its 10 minutes with its columns beside them, saying macOS gives one figure",
                   (lines[gpu_at].split(" | ")[0], lines[gpu_at + 1].endswith("color=%s" % p.GREEN), lines[gpu_at + 2].startswith("| image=@gpu "), lines[gpu_at + 2].endswith(" beside=true"),
@@ -589,10 +594,9 @@ def write_config(data):
     with open(peers.CONFIG_FILE, "w") as f: json.dump(data, f)
     return peers.load_config()
 good = {"name": "MacBook Pro", "address": "100.64.0.1", "token": "t0ken", "peers": [{"name": "MacBook Air", "address": "100.64.0.2"}]}
-results += [check("settings: read with the default port and tab style", write_config(good), dict(good, port=peers.DEFAULT_PORT, tabs="segmented")),
-            check("settings: without a token, a peer, with a bad address or an unknown tab style, the monitor runs as before",
-                  [write_config(dict(good, token="")), write_config(dict(good, peers=[])), write_config(dict(good, address="not an address")),
-                   write_config(dict(good, tabs="menu"))], [None] * 4),
+results += [check("settings: read with the default port", write_config(good), dict(good, port=peers.DEFAULT_PORT)),
+            check("settings: without a token, a peer, or with a bad address, the monitor runs as before",
+                  [write_config(dict(good, token="")), write_config(dict(good, peers=[])), write_config(dict(good, address="not an address"))], [None] * 3),
             check("settings: no file, nothing", (os.remove(peers.CONFIG_FILE), peers.load_config())[1], None)]
 try:
     peers.Server(dict(good, address="192.168.1.5", peers=[]), lambda: None, lambda: None, "").bind()
@@ -638,7 +642,7 @@ results.append(check("a peer's pill is kept only as (text, colour) segments", [p
 def touch_at(key, when):
     open(peers.select_file(key), "a").close()
     os.utime(peers.select_file(key), (when, when))
-two = dict(good, port=1, tabs="segmented", peers=[{"name": "MacBook Air", "address": "100.64.0.2"}, {"name": "Mac mini", "address": "100.64.0.3"}])
+two = dict(good, port=1, peers=[{"name": "MacBook Air", "address": "100.64.0.2"}, {"name": "Mac mini", "address": "100.64.0.3"}])
 picker = peers.Viewer(two, lambda: True, lambda: True, 5)
 picked = [picker.selected()]
 touch_at("1", 1000); picked.append(picker.selected()["name"])
@@ -656,7 +660,7 @@ def fake_fetch(peer, path):
     if path == "/chart": return b"<p>air chart</p>"
     if path == "/pill": return json.dumps({"name": peer["name"], "pill": [["2.3", "#30d158"]]}).encode()
     return json.dumps({"name": "MacBook Air", "pill": [["2.4", "#30d158"]], "body": "| image=X href=file:///Users/someone/Library/Application%20Support/SwiftBar/data/pressure/chart.html webview=true\n", "chart_at": 7.0}).encode()
-one = dict(good, port=1, tabs="segmented")
+one = dict(good, port=1)
 viewer = peers.Viewer(one, lambda: opened[0], lambda: False, 5, clock=lambda: clock[0], fetch=fake_fetch)
 for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
 viewer.step()
@@ -742,8 +746,8 @@ results += [check("the dropdown: the tabs, then this Mac's", (own_view[0] == tab
                   ("MacBook Air has not answered since 22:05 · its last readings below", "AIR")),
             check("before the Air's first answer", waiting_view, "Waiting for MacBook Air…"),
             check("without settings: no tabs", p.Monitor(write=[].append, power=False).viewer, None)]
-three_tabs = tabs.draw([("MacBook Air", [("2.3", "#30d158")]), ("MacBook Pro", [("40 · 60W", "#30d158")]), ("Mac mini", [("1.2", tabs.SILENT_FILL)])], 0, True, "pills")
-results.append(check("every tab style draws, as wide as the cards, at its height", [tabs.draw([("A", [("1", "#30d158")])], 0, dark, style)[1:]
-                     for style in tabs.STYLES for dark in (True, False)] + [three_tabs[1:]],
-                     [(500, tabs.HEIGHTS[style]) for style in tabs.STYLES for dark in (True, False)] + [(500, tabs.HEIGHTS["pills"])]))
+results.append(check("the tabs draw as wide as the cards and HEIGHT tall, in both appearances, with three Macs too",
+                     [tabs.draw([("A", [("1", "#30d158")])], 0, dark)[1:] for dark in (True, False)]
+                     + [tabs.draw([("MacBook Air", [("2.3", "#30d158")]), ("MacBook Pro", [("40 · 60W", "#30d158")]), ("Mac mini", [("1.2", tabs.SILENT_FILL)])], 0, True)[1:]],
+                     [(500, tabs.HEIGHT)] * 3))
 print("%d of %d passed" % (sum(results), len(results)))
