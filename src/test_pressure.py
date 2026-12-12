@@ -13,6 +13,7 @@ import pressure_monitor as p
 import core_chart
 import cores
 import peers
+import supervisor
 import tabs
 
 # ---- other Macs: never the real settings, selection or peer copies
@@ -884,5 +885,66 @@ results += [check("web state: the tabs in their order, a silent Mac in grey with
             check("web state: a Mac's chart page by its tab key", (state_mac.web_chart_path("this"), state_mac.web_chart_path("0"), state_mac.web_chart_path("5"), state_mac.web_chart_path("../x")),
                   (p.CHART_PAGE, peers.chart_file("MacBook Air"), None, None)),
             check("web state without other Macs: this Mac alone, no tabs", (lambda st: (st["tabs"], list(st["bodies"])))(linked.web_state()), ([], ["this"]))]
+
+# ---- the plugin script: one copy at a time, SwiftBar started again after a crash (temp folders only)
+import signal, subprocess
+sup_dir = tempfile.mkdtemp()
+sup_lock = sup_dir + "/supervisor.pid"
+HOLDER = ("import fcntl, os, sys, time\n"
+          "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+          "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+          "os.ftruncate(fd, 0); os.pwrite(fd, b'%d\\n' % os.getpid(), 0)\n"
+          "print('held', flush=True)\n"
+          "time.sleep(60)\n")
+def holder(*ignore):
+    """A process that holds the lock like a running copy; with signals ignored, it takes SIGKILL to stop."""
+    code = "import signal\n" + "".join("signal.signal(signal.%s, signal.SIG_IGN)\n" % name for name in ignore) + HOLDER
+    child = subprocess.Popen([sys.executable, "-I", "-c", code, sup_lock], stdout=subprocess.PIPE, text=True)
+    child.stdout.readline()
+    return child
+older = holder()
+sent = []
+def kill_logged(pid, sig):
+    sent.append(sig); os.kill(pid, sig)
+fd = supervisor.take_over(sup_lock, name="fake-plugin", wait_s=2, commands=lambda pid: "python3 fake-plugin", kill=kill_logged)
+older.wait(5)
+results += [check("one copy: the older copy is stopped with SIGTERM", (older.returncode, sent), (-signal.SIGTERM, [signal.SIGTERM])),
+            check("one copy: the new copy holds the lock with its pid", open(sup_lock).read(), "%d\n" % os.getpid())]
+os.close(fd)
+stubborn = holder("SIGTERM")
+fd = supervisor.take_over(sup_lock, name="fake-plugin", wait_s=0.5, commands=lambda pid: "python3 fake-plugin")
+stubborn.wait(5)
+results += [check("one copy: an older copy that ignores SIGTERM gets SIGKILL", stubborn.returncode, -signal.SIGKILL)]
+os.close(fd)
+stranger = holder()
+began = time.monotonic()
+fd = supervisor.take_over(sup_lock, name="fake-plugin", wait_s=0.2, commands=lambda pid: "something else")
+results += [check("one copy: a process that is not this script is left running", (stranger.poll(), time.monotonic() - began < 2), (None, True))]
+os.close(fd); stranger.kill(); stranger.wait()
+fd = supervisor.take_over(sup_lock, name="fake-plugin", wait_s=0.2, commands=lambda pid: "")
+results += [check("one copy: a free lock is taken at once", open(sup_lock).read(), "%d\n" % os.getpid())]
+os.close(fd)
+
+reports = tempfile.mkdtemp()
+os.makedirs(reports + "/Retired")
+relaunch_file = sup_dir + "/relaunched"
+def relaunch(since, running=False, clock_start=10000.0):
+    started_apps, clock = [], [clock_start]
+    def sleep(s): clock[0] += s
+    did = supervisor.relaunch_after_crash(since, report_dirs=(reports, reports + "/Retired"), relaunch_file=relaunch_file,
+                                          wait_s=30, running=lambda: running, start=lambda: started_apps.append(1),
+                                          clock=lambda: clock[0], sleep=sleep)
+    return did, len(started_apps), clock[0] - clock_start
+def report(name, mtime):
+    path = reports + "/" + name
+    open(path, "w").close(); os.utime(path, (mtime, mtime))
+report("SwiftBar-2026-12-10-100000.ips", 5000)
+report("Python-2026-12-11-100000.ips", 9500)
+results += [check("after a quit (no new SwiftBar crash report): SwiftBar stays quit, after 30 s of looking", relaunch(9000), (False, 0, 30.0))]
+report("Retired/SwiftBar-2026-12-11-220605.ips", 9600)
+results += [check("after a crash (a report since the copy started): SwiftBar is started again", relaunch(9000), (True, 1, 0.0)),
+            check("after a crash, with SwiftBar back already: not started twice", (os.remove(relaunch_file), relaunch(9000, running=True))[1], (False, 0, 0.0)),
+            check("a second crash within 10 minutes of a restart: not started again", (relaunch(9000), relaunch(9000, clock_start=10000.0 + 599))[1], (False, 0, 0.0)),
+            check("a crash 10 minutes after the last restart: started again", relaunch(9000, clock_start=10000.0 + 601), (True, 1, 0.0))]
 
 print("%d of %d passed" % (sum(results), len(results)))

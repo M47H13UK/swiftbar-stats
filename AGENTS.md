@@ -18,7 +18,14 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
   `Diagnostics/`, `Plugins/Users/` (SwiftBar's own cache folders), `bin/pill` (built from `src/pill.swift`).
 - Tests: `/usr/bin/python3 -I src/test_pressure.py` (they use temporary folders, never the live history).
 - Apply a change to the running plugin: `pkill -f lib/pressure_monitor.py`; `Plugins/pressure.5s.py`
-  starts it again within 2 s. After a change to `src/pill.swift`, run `bin/setup`.
+  starts it again within 2 s. After a change to `src/pill.swift`, run `bin/setup`. After a change to
+  `Plugins/pressure.5s.py` or `lib/supervisor.py`, run `bin/restart-swiftbar` instead: the script itself
+  must restart.
+- One copy of `Plugins/pressure.5s.py` at a time (`lib/supervisor.py`): SwiftBar 2.1.1 can lose track of a
+  copy at a quick display sleep and wake, and keeps reading it; two or three copies writing at once crashed
+  it (2026-12-11). A new copy stops the older one. After a SwiftBar crash (a `SwiftBar-*.ips` report), the
+  script starts SwiftBar again, at most once per 10 minutes. Healthy: one `pressure.5s.py` and one
+  `pressure_monitor.py` in `ps`, and one history row per 5 s.
 - Never start SwiftBar with a bare `open` from an agent shell: use `bin/restart-swiftbar`, which drops
   T3's variables (T3 kills processes that carry them when the thread goes idle).
 - The dropdown must fit the screen of the 14-inch Pro and the 13-inch Air without scrolling: measure the
