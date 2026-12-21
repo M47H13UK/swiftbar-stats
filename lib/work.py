@@ -30,9 +30,10 @@ INTERPRETERS = ("node", "python", "python3", "java", "ruby", "bash", "zsh", "sh"
 TOOLS = [(re.compile(pattern), name) for pattern, name in (
     (r"\b(vitest|jest)\b", "Tests"), (r"\btsc\b", "Typecheck"), (r"\b(eslint|expo lint|markdownlint\S*)\b", "Lint"),
     (r"\btlc2\b", "Model check"), (r"qemu-system", "Android emulator"), (r"\bgradle", "Android build"),
-    (r"\b(xcodebuild|swift-frontend|clang)\b", "iOS build"), (r"\b(metro|expo start)\b", "Metro"), (r"\bmaestro\b", "Phone test"),
-    (r"\besbuild\b", "Bundling"), (r"\bffmpeg\b", "Video"))]
+    (r"\b(xcodebuild|swift-frontend|clang)\b", "iOS build"), (r"\b(export:embed|hermesc|esbuild)\b", "Bundling"),
+    (r"\b(metro|expo start)\b|\bexpo/(bin/)?cli\S* start\b", "Metro"), (r"\bmaestro\b", "Phone test"), (r"\bffmpeg\b", "Video"))]
 PROGRAMS = {"codex": "Codex", "claude": "Claude"}
+UNTOLD = ("index", "main", "cli", "server", "worker", "child", "run")   # script names that say nothing on their own
 
 _libproc = _tcc = None
 
@@ -95,7 +96,9 @@ def place_of(folder, may_read=may_read):
                 folder = os.path.dirname(folder)
                 continue
             if not may_read(git):
-                return re.sub(r"-[0-9a-f]{12,}$", "", os.path.basename(folder))   # T3 adds a code to a long name
+                # T3 names it after the whole branch, "feature-checkout-flow", and adds a code to a long name
+                name = re.sub(r"^(feature|fix|setup|test|design|docs|chore)-|-[0-9a-f]{12,}$", "", os.path.basename(folder))
+                return project if re.fullmatch(r"[0-9a-f]{8,}(-\d+)?", name) else name   # a checkout named after a commit
             with open(os.path.join(git, "HEAD")) as f:
                 branch = f.read().strip().partition("ref: refs/heads/")[2]
         except (OSError, IndexError, UnicodeDecodeError):
@@ -118,8 +121,17 @@ def tool_name(command):
     for pattern, name in TOOLS:
         if pattern.search(command):
             return name, False
-    script = next((word for word in words[1:] if not word.startswith("-") and re.search(r"\.(m?[jt]s|cjs|py|rb|sh|jar)$", word)), None)
-    return (os.path.basename(script) if script else program), False
+    script = next((word for word in words[1:] if not word.startswith("-") and re.search(r"\.(m?[jt]s|cjs|py|rb|sh|jar)$|\bnode_modules/", word)), None)
+    return (script_name(script) if script else program), False
+
+
+def script_name(path):
+    """A script by the package it belongs to, else by its file, with its folder where the file's name says nothing."""
+    package = re.search(r".*\bnode_modules/(?:\.bin/)?((?:@[^/]+/)?[^/]+)", path)
+    if package:
+        return package.group(1)
+    folder, name = os.path.split(path)
+    return os.path.join(os.path.basename(folder), name) if name.split(".")[0] in UNTOLD else name
 
 
 def jobs(rows, limit, folder=folder_of, place=place_of):

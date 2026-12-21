@@ -452,19 +452,23 @@ results += [check("ps read: a decimal comma, sizes in bytes, a line that is none
             check("jobs: each folder is looked up once", len(asked), len(set(asked))),
             check("names: a script by its file, a known program, a simulator's own processes", [work.tool_name(command)[0] for command in (
                 "node /a/scripts/next-ll.mts", "/opt/bin/codex exec", "/Library/Developer/CoreSimulator/Volumes/x/SpringBoard", "/usr/bin/clang -c x.m", "/usr/libexec/sysmond", "")],
-                  ["next-ll.mts", "Codex", "iOS Simulator", "iOS build", "sysmond", "?"])]
+                  ["next-ll.mts", "Codex", "iOS Simulator", "iOS build", "sysmond", "?"]),
+            check("names: bundling and Metro told apart, a package by its name, a script called index by its folder too", [work.tool_name("node " + command)[0] for command in (
+                "/a/node_modules/@expo/cli/build/src/index.js export:embed --platform ios", "node_modules/expo/bin/cli start --port 8081", "/a/node_modules/x/node_modules/@scope/tool/dist/index.js", "node_modules/.bin/tool", "scripts/report/index.mjs", "index.js")],
+                  ["Bundling", "Metro", "@scope/tool", "tool", "report/index.mjs", "index.js"])]
 work_dir = os.path.realpath(tempfile.mkdtemp())
 def git_file(path, content):
     os.makedirs(os.path.dirname(work_dir + "/" + path), exist_ok=True)
     with open(work_dir + "/" + path, "w") as file: file.write(content)
 git_file("main/.git/HEAD", "ref: refs/heads/main\n"); git_file("side/.git/HEAD", "ref: refs/heads/fix/late-timer\n"); git_file("loose/.git/HEAD", "1596104aa\n")
-git_file("main/.git/worktrees/w1/HEAD", "ref: refs/heads/feature/checkout-flow\n"); git_file("trees/checkout-fl-0123456789abcdef/.git", "gitdir: %s/main/.git/worktrees/w1\n" % work_dir)
+git_file("main/.git/worktrees/w1/HEAD", "ref: refs/heads/feature/checkout-flow\n"); git_file("trees/feature-checkout-fl-0123456789abcdef/.git", "gitdir: %s/main/.git/worktrees/w1\n" % work_dir)
+git_file("trees/0123456789ab-81090/.git", "gitdir: %s/main/.git/worktrees/w2\n" % work_dir)
 os.makedirs(work_dir + "/main/src/deep")
 at = lambda path, **how: work.place_of(work_dir + "/" + path, **how)
 guard = {"may_read": lambda folder: "/main" not in folder}
 results += [check("places: the branch without its prefix; the project on its main branch or on none; a worktree's branch; none outside a repository",
-                  [at("main/src/deep"), at("side"), at("loose"), at("trees/checkout-fl-0123456789abcdef"), at("nothing"), work.place_of("")], ["main", "late-timer", "loose", "checkout-flow", None, None]),
-            check("places macOS guards are not opened: a worktree goes by its folder's name, the main folder by its own", [at("trees/checkout-fl-0123456789abcdef", **guard), at("main", **guard)], ["checkout-fl", "main"]),
+                  [at("main/src/deep"), at("side"), at("loose"), at("trees/feature-checkout-fl-0123456789abcdef"), at("nothing"), work.place_of("")], ["main", "late-timer", "loose", "checkout-flow", None, None]),
+            check("places macOS guards are not opened: a worktree goes by its folder's name, or its project where that is only a code, the main folder by its own", [at("trees/feature-checkout-fl-0123456789abcdef", **guard), at("trees/0123456789ab-81090", **guard), at("main", **guard)], ["checkout-fl", "main", "main"]),
             check("a guarded folder may be read only with its permission or full disk access", [work.may_read(work.HOME + "/" + folder, permitted=lambda service: service in granted) for folder, granted in (
                 ("Documents/x", ()), ("Documents/x", (work.GUARDED["Documents"],)), ("Desktop", (work.GUARDED["Documents"],)), ("Downloads/y", (work.FULL_ACCESS,)), (".t3/worktrees/x", ()))] + [work.may_read("/Volumes/USB/x"), work.may_read("/tmp/x")],
                   [False, True, False, True, True, False, True]),
