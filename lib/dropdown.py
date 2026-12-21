@@ -301,7 +301,8 @@ def cpu_facts(reading):
     facts, pace, fans = [], speed(reading), reading["fans"]
     if pace:
         ghz, top, busy = pace
-        facts.append(("Speed", "%.1f of %.1f GHz%s" % (ghz, top, "" if busy else " · idle"), rgb(ORANGE) if busy and ghz / top < HELD_BACK_SHARE else None))
+        text = "%.1f of %.1f GHz%s" % (ghz, top, "" if busy else " · idle") if ghz >= 0.05 else "idle · up to %.1f GHz" % top
+        facts.append(("Speed", text, rgb(ORANGE) if busy and ghz / top < HELD_BACK_SHARE else None))
     if reading["temp"] is not None:
         facts.append(("Temperature", "%d °C" % round(reading["temp"]), None))
     if fans is not None:

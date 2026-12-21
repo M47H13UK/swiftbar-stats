@@ -114,13 +114,13 @@ def core_busy(previous, current):
 
 def cpu_power_of(sample):
     """(CPU watts, clusters) from one powermetrics plist sample (bytes), or None if it carries no watts. A
-    cluster is a group of cores that share one speed: {"mhz", "max" (its highest step), "idle" (the share of
-    the time it did nothing)}."""
+    cluster is a group of cores that share one speed: {"mhz" (0 while it rests), "max" (its highest step),
+    "idle" (the share of the time it did nothing)}."""
     try:
         processor = plistlib.loads(sample)["processor"]
-        clusters = [{"mhz": cluster["freq_hz"] / 1e6, "max": max(state["freq"] for state in cluster["dvfm_states"]),
+        clusters = [{"mhz": (cluster.get("freq_hz") or 0) / 1e6, "max": max(state["freq"] for state in cluster["dvfm_states"]),
                      "idle": cluster.get("idle_ratio", 0) + cluster.get("down_ratio", 0)}
-                    for cluster in processor.get("clusters", []) if cluster.get("freq_hz") and cluster.get("dvfm_states")]
+                    for cluster in processor.get("clusters", []) if cluster.get("dvfm_states")]
         return processor["cpu_power"] / 1000, clusters
     except (plistlib.InvalidFileException, ExpatError, ValueError, KeyError, TypeError, AttributeError):   # a sample cut short
         return None

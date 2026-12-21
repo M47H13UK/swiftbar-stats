@@ -307,9 +307,10 @@ results += [check("M5 Pro layout: Super first, numbered after the Performance co
             check("core use: readings that don't pair up", (cores.core_busy(None, [(1, 1, 1, 1)]), cores.core_busy([(1, 1, 1, 1)], [(1, 1, 1, 1)] * 2)), (None, None)),
             check("CPU watts and each cluster's speed from a powermetrics sample; none from one without them or from garbage", [
                 cores.cpu_power_of(plistlib.dumps({"processor": {"cpu_power": 15956.0, "clusters": [
-                    {"name": "S-Cluster", "freq_hz": 2.878e9, "idle_ratio": 0.25, "down_ratio": 0.5, "dvfm_states": [{"freq": 1308}, {"freq": 4608}]}, {"name": "odd"}]}})),
+                    {"name": "S-Cluster", "freq_hz": 2.878e9, "idle_ratio": 0.25, "down_ratio": 0.5, "dvfm_states": [{"freq": 1308}, {"freq": 4608}]},
+                    {"name": "P-Cluster", "freq_hz": 0, "down_ratio": 1.0, "dvfm_states": [{"freq": 4056}]}, {"name": "odd"}]}})),
                 cores.cpu_power_of(plistlib.dumps({"processor": {"cpu_power": 1000.0}})), cores.cpu_power_of(plistlib.dumps({"elapsed_ns": 5})), cores.cpu_power_of(b"<plist")],
-                  [(15.956, [{"mhz": 2878.0, "max": 4608, "idle": 0.75}]), (1.0, []), None, None]),
+                  [(15.956, [{"mhz": 2878.0, "max": 4608, "idle": 0.75}, {"mhz": 0.0, "max": 4056, "idle": 1.0}]), (1.0, []), None, None]),
             check("watts between two energy readings; a counter that went back is left out", cores.watts_between({"GPU Energy": 10.0, "CPU Energy": 50.0}, {"GPU Energy": 12.5, "CPU Energy": 40.0}, 5.0),
                   {"GPU Energy": 0.5}),
             check("watts format", [figures.fmt_watts(0.14), figures.fmt_watts(9.94), figures.fmt_watts(53.04)], ["0.1 W", "9.9 W", "53 W"]),
@@ -393,6 +394,8 @@ results += [check("the cards in their order", [section.split(" ")[0] + " " + sec
                   ("CPU load 431 of 18 cores · 413 waiting · 53 W", ["image=@cpu", "image=@use"])),
             check("beside the columns: the fastest cores' speed, orange while they are busy but held back; the temperature; the faster fan", dropdown.cpu_facts(reading),
                   [("Speed", "2.9 of 4.6 GHz", figures.rgb(figures.ORANGE)), ("Temperature", "106 °C", None), ("Fans", "60% of top speed", None)]),
+            check("speed: the fast cores resting while the slow ones work is no held-back Mac", dropdown.cpu_facts(made(clusters=[{"mhz": 1700.0, "max": 2748, "idle": 0.3}, {"mhz": 0.0, "max": 4056, "idle": 1.0}])),
+                  [("Speed", "idle · up to 4.1 GHz", None)]),
             check("speed: idle cores are slow on purpose; without powermetrics no speed; a Mac without fans says so", [
                 dropdown.cpu_facts(made(clusters=[{"mhz": 1300.0, "max": 4608, "idle": 0.9}])), dropdown.cpu_facts(made(fans=[])), dropdown.cpu_facts(made())],
                   [[("Speed", "1.3 of 4.6 GHz · idle", None)], [("Fans", "none", None)], []]),
