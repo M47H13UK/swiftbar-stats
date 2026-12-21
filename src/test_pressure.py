@@ -3,7 +3,7 @@
 Nothing here touches the real history or the running monitor: the history module is pointed at a
 temporary folder and the monitor under test writes into a list.
 """
-import base64, json, os, plistlib, struct, sys, tempfile, time
+import base64, json, os, plistlib, struct, sys, tempfile, threading, time
 LIB = os.path.expanduser("~/Library/Application Support/SwiftBar/lib")
 sys.path.insert(0, LIB)
 import cards
@@ -507,6 +507,19 @@ waiting = p.Monitor(write=[].append, power=False)
 began = time.monotonic(); waiting.wait_for_cards(); waited = time.monotonic() - began
 results += [check("a page that opens before anything is drawn waits a moment, not for ever", (waiting.wake.is_set(), p.FRESH_WAIT_S <= waited < p.FRESH_WAIT_S + 1), (True, True))]
 
+# ---- drawing never waits for a program: on an overloaded Mac one `ps` can take many seconds
+started = []
+real_run, p.run = p.run, lambda *command, **_: started.append(command)
+alone = p.Monitor(write=[].append, power=False)
+alone.menu_windows = (1, float("inf"))                                 # the dropdown stays open
+alone.tick(time.time(), up)
+threading.Thread(target=alone.draw_loop, daemon=True).start()
+first_drawn = wait_for(lambda: alone.drawn is not None)
+alone.tick(time.time(), up + 5)
+second_drawn = wait_for(lambda: alone.drawn.still is alone.still)
+p.run = real_run
+results += [check("the drawing thread draws every reading while the dropdown is open, and starts no program", (first_drawn, second_drawn, alone.core_ticks is not None, started), (True, True, True, []))]
+
 # ---- a restart keeps every reading
 saved_state, p.STATE_FILE = p.STATE_FILE, tempfile.mkdtemp() + "/state.json"
 one_reading.tick(time.time(), up + 10)
@@ -648,7 +661,7 @@ results += [check("the worker draws the freeze card once per summary and appeara
                   ["--T3 froze 120 times in 7 days", "--Most often with delay 5 s or more: 37× as often as when calm"])]
 
 # ---- other Macs over Tailscale (peers.py)
-import threading, urllib.error, urllib.request
+import urllib.error, urllib.request
 def write_config(data):
     with open(peers.CONFIG_FILE, "w") as f: json.dump(data, f)
     return peers.load_config()

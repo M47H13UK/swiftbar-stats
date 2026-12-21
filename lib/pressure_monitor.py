@@ -15,17 +15,19 @@ Cores  = each core's use and the CPU and GPU watts (lib/cores.py), drawn as colu
          CPU watts are Apple's powermetrics figure, through a sudoers rule for that one command.
 Fans   = each fan's speed against its highest, on a Mac that has fans: a line in the CPU card.
 Temp   = the chip's hottest reading against THROTTLE_C: the CPU card's second line where the SMC has it.
-Disk   = free space on the startup disk (the APFS container all its volumes share), read by the worker:
+Disk   = free space on the startup disk (the APFS container all its volumes share), read by the drawing thread:
          a part of its own colour at the end of the menu bar pill under DISK_SHOW_GB, and beside the RAM
          card's heading in the same colour, which adds no height: the dropdown has no room for another card
          on a 14-inch screen.
 
 Threads: the main loop ticks once a second and only reads counters and writes to SwiftBar. Everything
 that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
-history files, the 48-hour summary and chart, and the question to the window server.
+history files, the 48-hour summary and chart, and the question to the window server. The dropdown is
+drawn in a thread of its own that starts no program: at a load of 600 one round of `ps` and `ioreg`
+took 27 s (2026-12-22), and the cards must not stand still that long just when someone looks.
 
 One reading, one set of figures: at every sample the main loop puts a copy of itself aside (`still`).
-The worker draws the cards, and this Mac's pill on its tab, from that copy, and publishes them together
+The drawing thread draws the cards, and this Mac's pill on its tab, from that copy, and publishes them together
 (`drawn`), so no figure in the dropdown is older or newer than another.
 
 Other Macs = with data/peers.json (bin/remote-setup), tabs at the top of the dropdown, one per Mac with its
@@ -97,7 +99,6 @@ PASS_THROUGH_W = 1.0     # less than this into or out of the battery while plugg
 # happened, so 30 GB still warns about an hour before the 8 GB at which the owner's test runs refuse.
 DISK_SHOW_GB = 30
 DISK_RED_GB = 15
-DISK_REFRESH_S = 30
 
 # SwiftBar keeps every byte a streamable plugin has written until the plugin restarts. Ask it to
 # restart this one once that is worth freeing, preferably while the Mac is calm.
@@ -859,7 +860,7 @@ def rgb(colour):
 
 def timeline_lines(report, watts_now=None, freeze_image=None):
     """The last 48 hours as charts (load by band, delay, each T3 freeze; under it the whole Mac's watts),
-    then a submenu of what makes T3 freeze (freeze_card, drawn by the worker as `freeze_image`).
+    then a submenu of what makes T3 freeze (freeze_card, drawn by the drawing thread as `freeze_image`).
 
     The charts sit in the dropdown itself, not in a submenu, so that they are visible at once. With the
     watts they share one card and one time axis, and the legend is in the tooltip, so that the dropdown
@@ -1052,7 +1053,7 @@ class Monitor:
         self.sent = None
         self.bytes_out = 0
 
-        # helper threads
+        # helper threads: the worker (worker_loop) and the drawing thread (draw_loop)
         self.probes = collections.deque(maxlen=64)         # (awake seconds at the end, how long the start took)
         self.probe_started = None
         self.gpu = (None, None)
@@ -1063,7 +1064,7 @@ class Monitor:
         self.core_ticks = None
         self.core_busy = None                              # busy percent per logical CPU
         self.drawn = None                                  # Drawn: the dropdown as cards, with this Mac's pill and the tabs
-        self.wake = threading.Event()                      # set to have the worker draw now, not at its next turn
+        self.wake = threading.Event()                      # set to have the dropdown drawn now, not at the next turn
         self.freeze_image = None                           # the freeze card as (base64 PNG, width, height)
         self.freeze_key = None                             # (summary time, dark) it was drawn for
         self.processes = []
@@ -1081,7 +1082,7 @@ class Monitor:
 
         # the web page (lib/web.py): bound by run(); without it the menu bar item opens the native menu
         self.web = web.Server(self.web_state, self.web_chart_path, before_open=self.wait_for_cards)
-        self.web_height = 600                              # pt: the pop-over's, set by the worker
+        self.web_height = 600                              # pt: the pop-over's, set by the drawing thread
         self.screen_h = web.FALLBACK_SCREEN_H
         self.viewer = peers.Viewer(config, lambda: self.dropdown_open(awake_seconds()), lambda: self.dark, SAMPLE_S,
                                    wants_all=self.web.active) if config else None
@@ -1094,7 +1095,7 @@ class Monitor:
         signal.signal(signal.SIGTERM, self.stop)
         self.cpu_power = cores.CpuPower(clock=awake_seconds)
         self.cpu_power.start()
-        targets = [self.probe_loop, self.writer_loop, self.worker_loop, self.window_loop]
+        targets = [self.probe_loop, self.writer_loop, self.worker_loop, self.draw_loop, self.window_loop]
         if self.web.bind():
             targets.append(self.web.serve)
         if self.server:
@@ -1146,13 +1147,13 @@ class Monitor:
             self.still = self.stand_still()
             if self.dropdown_open(now_up):
                 self.wake.set()
-        drawn = self.drawn                               # one read: the worker replaces it
+        drawn = self.drawn                               # one read: the drawing thread replaces it
         if self.body is None or drawn is not self.body_drawn:
             self.body, self.body_drawn = drawn.body if drawn else self.plain_body(now, now_up), drawn
         self.emit(now_up)
 
     def stand_still(self):
-        """A copy of the monitor as it stands, for the worker to draw from while the monitor moves on: its
+        """A copy of the monitor as it stands, to draw from while the monitor moves on: its
         readings are never changed in place, only replaced."""
         still = copy.copy(self)
         still.still = still.drawn = still.body_drawn = still.peer_drawn = None   # else each copy keeps every earlier one
@@ -1186,7 +1187,7 @@ class Monitor:
         self.body = None                             # redrawn by tick()
 
     def plain_body(self, now, now_up):
-        """The dropdown's sections as plain rows, until the worker has drawn the first cards."""
+        """The dropdown's sections as plain rows, until the first cards are drawn."""
         try:
             return "\n".join(line for line in self.body_lines(now, now_up) if not line.startswith("| image=@")) + "\n"
         except Exception as error:  # noqa: BLE001 - keep the menu bar number whatever happens below it
@@ -1194,7 +1195,7 @@ class Monitor:
 
     def draw_cards(self, dark):
         """Draw the latest reading's dropdown as cards (cards.py), with the tabs over it, for the main loop
-        and the web page to show. Runs in the worker."""
+        and the web page to show. Runs in the drawing thread."""
         self.draw_freeze_card(dark)
         still = self.still
         lines = still.card_lines(dark)
@@ -1202,7 +1203,7 @@ class Monitor:
             self.drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", self.draw_tabs(still.own_pill()))
 
     def draw_peer_cards(self, dark):
-        """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the worker."""
+        """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the drawing thread."""
         still = self.still
         lines = still.card_lines(dark, for_peer=True)
         if lines is not None:
@@ -1216,25 +1217,25 @@ class Monitor:
 
     def drawn_for_peer(self, dark):
         """What the server sends another Mac: (pill, body, summary time) of the latest reading, or of the
-        one drawn last when the worker is too busy to draw; None before the first drawing."""
+        one drawn last when the drawing takes too long; None before the first drawing."""
         wanted = self.still
         self.wait_for(lambda: self.peer_drawn and not older(self.peer_drawn[0], wanted) and self.peer_drawn[1] == dark)
         return self.peer_drawn[2:] if self.peer_drawn else None
 
     def wait_for_cards(self):
-        """Give the worker a moment to draw the latest reading, for a page that opens after a while closed."""
+        """Wait a moment until the latest reading is drawn, for a page that opens after a while closed."""
         wanted = self.still
         self.wait_for(lambda: self.drawn and not older(self.drawn.still, wanted))
 
     def wait_for(self, done):
-        """Have the worker draw now and wait until `done()`, FRESH_WAIT_S at most. Never on the main loop."""
+        """Have the dropdown drawn now and wait until `done()`, FRESH_WAIT_S at most. Never on the main loop."""
         self.wake.set()
         give_up = time.monotonic() + FRESH_WAIT_S
         while not done() and time.monotonic() < give_up:
             time.sleep(0.02)
 
     def draw_freeze_card(self, dark):
-        """Draw the freeze card when the summary or the appearance changed. Runs in the worker."""
+        """Draw the freeze card when the summary or the appearance changed. Runs in the drawing thread."""
         report, atlas = self.report, pill.load_atlas()
         if not report or "error" in report or not report.get("conditions") or atlas is None:
             return
@@ -1288,7 +1289,7 @@ class Monitor:
 
     def draw_tabs(self, own):
         """The tabs' SwiftBar line with `own` as this Mac's pill, drawn again only when what they show
-        changed; None without other Macs or the glyph atlas. Runs in the worker."""
+        changed; None without other Macs or the glyph atlas. Runs in the drawing thread."""
         if self.viewer is None:
             return None
         order = peers.tab_order(self.peer_config)
@@ -1383,7 +1384,7 @@ class Monitor:
 
         # Delay: what the menu bar colour shows
         window = now_up - DELAY_WINDOW_S
-        timer = max([seconds for up, seconds in tuple(self.lateness) if up > window], default=0.0)   # a copy: the worker reads this too
+        timer = max([seconds for up, seconds in tuple(self.lateness) if up > window], default=0.0)   # a copy: the main loop adds to it meanwhile
         probe = worst_delay((), tuple(self.probes), self.probe_started, now_up, window)
         lines += delay_lines(samples, now, self.delay, timer, probe)
 
@@ -1571,8 +1572,6 @@ class Monitor:
         """Everything slow or able to stall: other programs, the summary, the chart, the state file."""
         due = collections.defaultdict(float)
         restart_asked = 0.0
-        cards_drawn = float("-inf")
-        peer_asks_drawn = 0
 
         def every(name, seconds, now_up):
             if now_up >= due[name]:
@@ -1584,8 +1583,6 @@ class Monitor:
             now, now_up = time.time(), awake_seconds()
             try:
                 # First the chores that start no program, then the ones that can hang on starting one.
-                if every("disk", DISK_REFRESH_S, now_up):
-                    self.disk = disk_space()
                 if every("report", REPORT_REFRESH_S, now_up):
                     try:
                         report = history.summary(now)
@@ -1596,7 +1593,35 @@ class Monitor:
                     self.report = report
                 if every("persist", PERSIST_S, now_up):
                     self.save_samples()
-                if every("cores", SAMPLE_S, now_up):
+                if self.bytes_out > RESTART_AFTER_BYTES and now_up - restart_asked > RESTART_RETRY_S and (
+                        self.bytes_out > RESTART_FORCED_BYTES
+                        or (self.samples and self.samples[-1]["load"] < RESTART_CALM_LOAD
+                            and self.header_delay(now_up) < DELAY_ORANGE_S)):
+                    restart_asked = now_up
+                    run(["/usr/bin/open", "-g", "swiftbar://refreshplugin?name=%s" % PLUGIN_NAME])
+                if every("gpu", GPU_REFRESH_S, now_up):
+                    self.gpu = gpu_stats()
+                if every("top", TOP_REFRESH_S, now_up):
+                    self.processes = top_processes()
+                if every("appearance", APPEARANCE_REFRESH_S, now_up):
+                    self.dark = dark_appearance()
+                if every("screen", SCREEN_REFRESH_S, now_up):
+                    self.screen_h = web.screen_height()
+            except Exception:  # noqa: BLE001 - a failed chore is retried on its next turn
+                pass
+            time.sleep(1)
+
+    def draw_loop(self):
+        """Draw the dropdown, here and for another Mac that asks, and read what the cards need that comes
+        without starting a program. Wakes at once for a new reading while someone looks (`wake`)."""
+        cards_drawn = read_at = height_at = float("-inf")
+        peer_asks_drawn = 0
+        while True:
+            now_up = awake_seconds()
+            try:
+                if now_up - read_at >= SAMPLE_S - 0.5:   # between two samples, so that each finds a new reading
+                    read_at = now_up
+                    self.disk = disk_space()
                     self.read_energy(now_up)
                     self.read_cores()
                 # Drawing the cards costs about 0.2 s and each send about 70 KB, which SwiftBar keeps:
@@ -1613,23 +1638,10 @@ class Monitor:
                     peer_asks_drawn, dark = self.server.asks, self.server.dark
                     if self.peer_drawn is None or self.peer_drawn[0] is not self.still or self.peer_drawn[1] != dark:
                         self.draw_peer_cards(dark)
-                if self.bytes_out > RESTART_AFTER_BYTES and now_up - restart_asked > RESTART_RETRY_S and (
-                        self.bytes_out > RESTART_FORCED_BYTES
-                        or (self.samples and self.samples[-1]["load"] < RESTART_CALM_LOAD
-                            and self.header_delay(now_up) < DELAY_ORANGE_S)):
-                    restart_asked = now_up
-                    run(["/usr/bin/open", "-g", "swiftbar://refreshplugin?name=%s" % PLUGIN_NAME])
-                if every("gpu", GPU_REFRESH_S, now_up):
-                    self.gpu = gpu_stats()
-                if every("top", TOP_REFRESH_S, now_up):
-                    self.processes = top_processes()
-                if every("appearance", APPEARANCE_REFRESH_S, now_up):
-                    self.dark = dark_appearance()
-                if every("screen", SCREEN_REFRESH_S, now_up):
-                    self.screen_h = web.screen_height()
-                if every("web height", SAMPLE_S, now_up):
+                if now_up - height_at >= SAMPLE_S:
+                    height_at = now_up
                     self.web_height = web.popover_height(self.web_state(), self.screen_h)
-            except Exception:  # noqa: BLE001 - a failed chore is retried on its next turn
+            except Exception:  # noqa: BLE001 - a failed drawing is tried again at the next turn
                 pass
             self.wake.wait(1)
             self.wake.clear()

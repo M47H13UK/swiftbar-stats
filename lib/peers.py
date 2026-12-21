@@ -194,7 +194,7 @@ class Server:
 
 class Viewer:
     """Which Mac the dropdown shows, the shown Mac's latest dropdown and every other Mac's pill. Runs in its
-    own thread; the main loop and the worker only read `shown`, `body`, `pills` and `failing`."""
+    own thread; the main loop and the drawing thread only read `shown`, `body`, `pills` and `failing`."""
 
     def __init__(self, config, dropdown_open, dark, open_poll_s, clock=time.time, fetch=None, wants_all=None):
         self.config = config
