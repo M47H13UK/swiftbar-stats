@@ -36,7 +36,7 @@ bin/remote-setup                    # the first Mac again, so it learns the othe
 - Each Mac answers only on its Tailscale address, never on the Wi-Fi, and only to the Macs in `data/peers.json` that send its token. That file is kept out of git.
 - A Mac that sleeps, or waits at the login screen after a restart, does not answer: the row says since when, and its last dropdown stays.
 - Tailscale signs a Mac out after 180 days unless you turn that off: in its admin console, Machines, each Mac's menu, Disable key expiry.
-- This Mac asks every other Mac for its pill, and the shown one for its dropdown too: every 5 s with the dropdown open, every 30 s with it closed. While the pop-over is open it asks every Mac for its dropdown, so a tab shows at once. The shown Mac draws its cards once per ask, at most every 4 s; a pill alone costs it no drawing.
+- This Mac asks every other Mac for its pill, and the shown one for its dropdown too: every 5 s with the dropdown open, every 30 s with it closed. While the pop-over is open it asks every Mac for its dropdown, so a tab shows at once. The shown Mac draws its cards once per reading it is asked for, and sends them with the pill of that same reading; a pill alone costs it no drawing.
 
 ## Tests
 

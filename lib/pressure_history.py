@@ -6,7 +6,8 @@ summary(now)            the last 48 hours as a timeline (highest load and the wh
                         and for the last 7 days how often T3 froze under each slow-down condition.
 
 T3 logs every time its server is blocked for 2 s or more to event-loop-stalls.ndjson. That log
-rotates, so new entries are copied into this module's own file before they can be lost.
+rotates, so new entries are copied into this module's own file before they can be lost. T3 also logs a
+Mac that slept as one long block: the time asleep is taken out (_awake_stalls).
 """
 
 import bisect
@@ -37,11 +38,12 @@ REPORT_DAYS = 7
 KEEP_DAYS = 8
 REFRESH_S = 600        # recompute the summary at most every 10 minutes...
 STALL_REFRESH_S = 60   # ...or every minute while new freezes keep arriving
+STALL_MIN_MS = 2000    # the shortest block T3 logs
 SAMPLE_GAP_S = 15      # with no recorded gap, a longer wait between samples means nothing was recorded
 DEFAULT_WEIGHT_S = 5   # time credited to a sample whose gap is unknown and not measurable
 TIMELINE_S = 48 * 3600
 TIMELINE_BUCKET_S = 1200
-SUMMARY_VERSION = 9   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
+SUMMARY_VERSION = 10   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
 
 OLD_SAMPLE_S = 5       # before the delay column, a sample was due this long after the previous one
 DELAY_HIGH_S = 5
@@ -203,6 +205,27 @@ def _sample_for(samples, times, t):
     return samples[min(near, key=lambda j: abs(times[j] - t))] if near else None
 
 
+def _awake_stalls(samples, stalls):
+    """The stalls as (time, awake ms), without the stretches between two samples in which the Mac slept. One
+    that ended with no sample near it is left out: the Mac was asleep, or nothing was recorded to tell."""
+    times = [sample["t"] for sample in samples]
+    out = []
+    for t, delay_ms in stalls:
+        if _sample_for(samples, times, t) is None:
+            continue
+        start, asleep = t - delay_ms / 1000, 0.0
+        i = max(1, bisect.bisect_right(times, start))
+        while i < len(samples) and times[i - 1] < t:
+            nap = times[i] - times[i - 1] - samples[i]["weight"]
+            if nap > 2:                                    # sample times are whole seconds: less is rounding
+                asleep += min(times[i], t) - max(times[i - 1], start)
+            i += 1
+        awake_ms = delay_ms - 1000 * asleep
+        if awake_ms >= STALL_MIN_MS:
+            out.append((t, awake_ms))
+    return out
+
+
 def _timeline(samples, stalls, now, span=TIMELINE_S):
     """The last `span` seconds per clock-aligned bucket and per clock minute (None where nothing was
     recorded): the highest load, the worst delay, and the whole Mac's average and highest watts; and
@@ -278,8 +301,8 @@ def _summarise(now):
     since = now - REPORT_DAYS * 86400
     paths = sorted(glob.glob(os.path.join(DATA_DIR, "load-*.csv")))
     samples = [dict(zip(COLUMNS, row)) for row in _read_csv(paths, since, len(COLUMNS))]
-    stalls = _read_csv([STALLS_FILE], since)
     _intervals(samples)
+    stalls = _awake_stalls(samples, _read_csv([STALLS_FILE], since))
     page = _timeline(samples, stalls, now, REPORT_DAYS * 86400)
     page = {key: page[key] for key in ("end", "first_minute", "minutes", "minute_delays", "minute_power",
                                        "minute_power_counts", "minute_power_peaks", "freezes")}

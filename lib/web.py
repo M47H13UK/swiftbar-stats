@@ -39,7 +39,7 @@ HOST = "127.0.0.1"
 KEY_FILE = os.path.join(peers.SELECT_DIR, "web.json")
 PAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_page.html")
 OPEN_S = 8                  # the page counts as open this long after its last ask; it asks every POLL_MS
-POLL_MS = 2500
+POLL_MS = 1000              # the menu bar's figures stand still for 5 s: the page is at most a second behind them
 WIDTH = 520                 # pt: the cards' 500 and a margin either side
 TITLE_BAR_H = 32            # pt: SwiftBar's own bar above the page in its pop-over
 TABS_H, ROW_H, TEXT_H, PAD_H = 36, 32, 22, 12   # pt of the page's parts (web_page.html), for the pop-over's height
@@ -177,11 +177,13 @@ def popover_height(state, screen_h):
 class Server:
     """The page's server. `state()` returns {"dark", "shown", "tabs": [{"key", "name", "pill", "silent"}],
     "bodies": {key: SwiftBar lines or None}, "silent": {key: "HH:MM" or None}}; the key "this" is this
-    Mac's. `chart_path(key)` is a Mac's chart page, or None."""
+    Mac's. `chart_path(key)` is a Mac's chart page, or None. `before_open()` runs before the page is first
+    sent, to have the cards show the latest reading."""
 
-    def __init__(self, state, chart_path, key_file=KEY_FILE, clock=time.monotonic):
+    def __init__(self, state, chart_path, key_file=KEY_FILE, clock=time.monotonic, before_open=lambda: None):
         self.state = state
         self.chart_path = chart_path
+        self.before_open = before_open
         self.key_file = key_file
         self.clock = clock
         self.key = None
@@ -285,6 +287,7 @@ class Server:
                     return self.reply(403)
                 server.seen = server.clock()
                 if method == "GET" and url.path == "/":
+                    server.before_open()
                     return self.reply(200, server.page().encode(), "text/html; charset=utf-8", policy=PAGE_POLICY)
                 if method == "GET" and url.path == "/state":
                     have = dict(part.split(":", 1) for part in one("have").split(",") if ":" in part)

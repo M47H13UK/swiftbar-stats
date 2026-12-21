@@ -37,6 +37,9 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
   token live only in `data/peers.json`; never write an address or the token into a tracked file. Tailscale
   here is the Homebrew command-line version run as a system service (`tailscale status` shows it), signed in
   with `--operator` so no command after setup needs sudo.
+- One reading, one set of figures: cards and tabs are drawn from `Monitor.still`, the copy the main loop puts
+  aside at each reading, never from the live fields. A figure shown in two places is worked out once
+  (`mac_watts_shown`), and a new one follows the same rule.
 - Each card's first line carries a `tooltip=` (the ⓘ): update its text when the card's meaning changes.
 - The pop-over (`lib/web.py`, `lib/web_page.html`): a left click on the menu bar item opens the dropdown as a
   page served on 127.0.0.1 only, with a key from `~/Library/Caches/swiftbar-pressure/web.json` (mode 600) in

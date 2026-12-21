@@ -24,6 +24,10 @@ Threads: the main loop ticks once a second and only reads counters and writes to
 that can stall under overload runs beside it: starting the probe program, `ioreg` and `ps`, the
 history files, the 48-hour summary and chart, and the question to the window server.
 
+One reading, one set of figures: at every sample the main loop puts a copy of itself aside (`still`).
+The worker draws the cards, and this Mac's pill on its tab, from that copy, and publishes them together
+(`drawn`), so no figure in the dropdown is older or newer than another.
+
 Other Macs = with data/peers.json (bin/remote-setup), tabs at the top of the dropdown, one per Mac with its
          menu bar pill (lib/tabs.py), show another Mac's dropdown instead of this one's, over Tailscale
          (lib/peers.py). The menu bar stays this Mac's.
@@ -33,6 +37,7 @@ Web page = a left click on the menu bar item opens the dropdown as a small web p
 """
 
 import collections
+import copy
 import ctypes
 import json
 import math
@@ -119,8 +124,8 @@ ACTIVITY_MONITOR = "bash=/usr/bin/open param1=-b param2=com.apple.ActivityMonito
 STREAM_SEPARATOR = b"~~~\n"        # SwiftBar shows what came before it (trailing-separator mode)
 MENU_WINDOW_LAYER = 101            # kCGPopUpMenuWindowLevel
 MENU_WINDOWS_FRESH_S = 3
-CARDS_CLOSED_S = 15      # the cards are redrawn every SAMPLE_S while the dropdown is open, this often while it is closed
-PEER_DRAW_MIN_S = SAMPLE_S - 1   # another Mac's ask is drawn for at most this often: one drawing per ask at its 5 s
+CARDS_CLOSED_S = 15      # the cards are redrawn for every reading while the dropdown is open, this often while it is closed
+FRESH_WAIT_S = 0.8       # a page that opens, or another Mac that asks, waits this long for the latest reading's cards
 
 MEMORY_LEVELS = {1: ("normal", GREEN), 2: ("warning", YELLOW), 4: ("critical", RED)}
 HEAT_STATES = {0: ("nominal", GREEN, ""), 1: ("fair", GREEN, ""),
@@ -194,6 +199,11 @@ TOP_TIP = """Programs using the most CPU right now.
 • Click to open Activity Monitor"""
 
 
+# The dropdown as last drawn: the reading it shows, this Mac's pill, the cards' SwiftBar lines, and the tabs' line
+# (None without other Macs).
+Drawn = collections.namedtuple("Drawn", "still pill body tabs")
+
+
 # ---------- collectors ----------
 
 _LIBSYSTEM = None
@@ -233,30 +243,6 @@ def boot_id():
         return sysctl("kern.bootsessionuuid", ctypes.create_string_buffer(64)).value.decode()
     except (OSError, UnicodeDecodeError):
         return None
-
-
-def cpu_ticks():
-    """Cumulative [busy, idle] ticks across all cores (host_statistics HOST_CPU_LOAD_INFO)."""
-    try:
-        lib = libsystem()
-        info = (ctypes.c_uint * 4)()  # user, system, idle, nice
-        count = ctypes.c_uint(4)
-        if lib.host_statistics(lib.mach_host_self(), 3, info, ctypes.byref(count)) != 0:
-            return None
-        user, system, idle, nice = info
-        return [user + system + nice, idle]
-    except (OSError, AttributeError):
-        return None
-
-
-def cpu_busy_percent(previous, current):
-    if not previous or not current:
-        return None
-    busy = current[0] - previous[0]
-    idle = current[1] - previous[1]
-    if busy < 0 or idle < 0 or busy + idle == 0:  # counter wrap or no time passed
-        return None
-    return round(100 * busy / (busy + idle))
 
 
 class _SwapUsage(ctypes.Structure):
@@ -667,6 +653,11 @@ def fan_line(fans):
     return "%s | color=%s size=12" % (text, fan_color(percent / 100))
 
 
+def rounded_watts(watts):
+    """`watts` as fmt_watts writes them, so that figures worked out from others add up as written."""
+    return round(watts, 1) if abs(watts) < 9.95 else round(watts)
+
+
 def fmt_watts(watts):
     return "%.1f W" % watts if watts < 9.95 else "%d W" % round(watts)
 
@@ -792,6 +783,17 @@ def delay_lines(samples, now, delay, timer, probe):
     return lines
 
 
+def mac_watts_shown(watts, battery, mac_w):
+    """The Mac's own watts as the dropdown writes them, in the charger card and in the power line alike, so
+    that they add up with the charger's: what the charger gives less what charges the battery (plus what
+    the battery adds). The SMC's whole-Mac reading (`mac_w`) is taken at another instant than its charger
+    reading, up to 9 W apart, so it counts only on battery, or while the battery's flow is unknown."""
+    flow = (battery or {}).get("battery_w")
+    if watts is None or watts < CHARGER_MIN_W or flow is None:
+        return mac_w
+    return max(0.0, rounded_watts(watts) - rounded_watts(flow)) if abs(flow) >= PASS_THROUGH_W else watts
+
+
 def power_flow(watts, battery, mac_w=None):
     """Where the power goes, for the charger card: {"head", "colour", "tip", "segments", "sentence"}, or None
     without any reading. `segments` are the split bar's (label, watts, rgb): what the charger feeds while
@@ -806,6 +808,7 @@ def power_flow(watts, battery, mac_w=None):
     battery = battery or {}
     flow, percent = battery.get("battery_w"), battery.get("percent")
     level = "" if percent is None else " · %d%%" % percent
+    mac = mac_watts_shown(watts, battery, mac_w)
 
     def labelled(parts):
         return [("%s %s · %d%%" % (name, fmt_watts(value), share), value, colour)
@@ -823,16 +826,15 @@ def power_flow(watts, battery, mac_w=None):
         return {"head": "Charger too weak · battery draining" + level, "colour": ORANGE, "tip": CHARGER_TIP,
                 "segments": labelled([("Charger", watts, rgb(GREEN)), ("Battery", -flow, rgb(ORANGE))]),
                 "sentence": "Mac uses %s: %s from the charger, %s from the battery" % (
-                    fmt_watts(watts - flow), fmt_watts(watts), fmt_watts(-flow))}
+                    fmt_watts(mac), fmt_watts(watts), fmt_watts(-flow))}
     if flow >= PASS_THROUGH_W:
-        mac = max(0.0, watts - flow)
         return {"head": "Charging" + ("" if percent is None else " · battery %d%%" % percent), "colour": GREEN, "tip": CHARGER_TIP,
                 "segments": labelled([("Mac", mac, MAC_BLUE), ("Battery", flow, rgb(GREEN))]),
                 "sentence": "Charger gives %s: %s run the Mac, %s charge the battery" % (fmt_watts(watts), fmt_watts(mac), fmt_watts(flow))
                 if mac > 0 else "Charger gives %s: all of it charges the battery" % fmt_watts(watts)}
     full = battery.get("full") or (percent is not None and percent >= 100)
     return {"head": "Plugged in · battery full 100%" if full else "Plugged in · not charging" + ("" if percent is None else " · battery %d%%" % percent),
-            "colour": GREEN, "tip": CHARGER_TIP, "segments": labelled([("Mac", watts, MAC_BLUE)]),
+            "colour": GREEN, "tip": CHARGER_TIP, "segments": labelled([("Mac", mac, MAC_BLUE)]),
             "sentence": "Charger gives %s: all of it runs the Mac" % fmt_watts(watts)}
 
 
@@ -913,8 +915,8 @@ def power_use_lines(timeline, watts_now):
         return []
     parts = ["Power use" + ("" if watts_now is None else " %s now" % fmt_watts(watts_now))]
     if recorded:
-        parts += ["average %s" % fmt_watts(timeline["power_mean"]),
-                  "peak %s" % fmt_watts(max(w for w in timeline["power_peaks"] if w is not None))]
+        peaks = [w for w in timeline["power_peaks"] + [watts_now] if w is not None]   # the summary is minutes old: now can top it
+        parts += ["average %s" % fmt_watts(timeline["power_mean"]), "peak %s" % fmt_watts(max(peaks))]
         if timeline["power_since"] - timeline["start"] > timeline["bucket_s"]:
             since = time.localtime(timeline["power_since"])
             parts.append("since %s %d %s" % (time.strftime("%a", since), since.tm_mday, time.strftime("%b %H:%M", since)))
@@ -977,6 +979,11 @@ def freeze_card(conditions):
     return lines, [(row["name"], row["rate"] / top if top else 0, label(row), rgb(colour(row))) for row in rated]
 
 
+def older(still, wanted):
+    """Whether `still` is from an earlier reading than `wanted` (both Monitor copies; None before the first)."""
+    return wanted is not None and still.samples[-1]["up"] < wanted.samples[-1]["up"]
+
+
 def silent_line(name, since):
     """The row under the tabs while the shown Mac does not answer: since when; its last dropdown follows."""
     return "%s has not answered since %s · its last readings below | size=12 color=%s" % (
@@ -1027,8 +1034,7 @@ class Monitor:
         # main loop
         self.samples = []                                  # one reading per SAMPLE_S, GRAPH_WINDOW_S deep
         self.lateness = collections.deque(maxlen=64)       # (awake seconds, how late a tick fired)
-        self.ticks = None
-        self.busy = None
+        self.delay = 0.0                                   # the delay behind the menu bar item's colour
         self.memory = None
         self.heat = None
         self.temp = None                                   # °C at the chip's hottest point; None where the SMC lacks it
@@ -1038,8 +1044,9 @@ class Monitor:
         self.fans = None                                   # [(rpm, max rpm)]; [] without fans; None unknown
         self.header = None                                 # (text, colour, disk part) of the menu bar item
         self.header_text = None                            # its SwiftBar line
-        self.body_card_version = 0                         # card_version that body was made from
-        self.body = None                                   # the dropdown for the latest reading
+        self.still = None                                  # this monitor as it stood at the latest reading (a copy)
+        self.body = None                                   # the dropdown's cards, or before the first ones its plain rows
+        self.body_drawn = None                             # the Drawn that body came from
         self.shown_body = None                             # the dropdown SwiftBar has now
         self.sent = None
         self.bytes_out = 0
@@ -1054,10 +1061,10 @@ class Monitor:
         self.energy_reading = None                         # (joules by counter, awake seconds) of the last reading
         self.core_ticks = None
         self.core_busy = None                              # busy percent per logical CPU
-        self.card_body = None                              # the dropdown drawn as cards, newest first
+        self.drawn = None                                  # Drawn: the dropdown as cards, with this Mac's pill and the tabs
+        self.wake = threading.Event()                      # set to have the worker draw now, not at its next turn
         self.freeze_image = None                           # the freeze card as (base64 PNG, width, height)
         self.freeze_key = None                             # (summary time, dark) it was drawn for
-        self.card_version = 0                              # counts card_body's redraws
         self.processes = []
         self.report = None
         self.menu_windows = (0, 0.0)                       # (count, awake seconds when counted)
@@ -1067,13 +1074,12 @@ class Monitor:
         # other Macs (lib/peers.py), without data/peers.json none of it
         config = peer_config or peers.load_config()
         self.peer_config = config
-        self.peer_body = None                              # (the dropdown drawn for a peer, its summary time)
+        self.peer_drawn = None                             # (still, dark, pill, body, summary time) drawn for another Mac
         self.server = peers.Server(config, self.own_pill, self.drawn_for_peer, CHART_PAGE) if config else None
-        self.tabs_line = None                              # the tabs as a SwiftBar line, drawn by the worker
-        self.tabs_key = None                               # what they were drawn from
+        self.tabs_key = None                               # what drawn.tabs shows
 
         # the web page (lib/web.py): bound by run(); without it the menu bar item opens the native menu
-        self.web = web.Server(self.web_state, self.web_chart_path)
+        self.web = web.Server(self.web_state, self.web_chart_path, before_open=self.wait_for_cards)
         self.web_height = 600                              # pt: the pop-over's, set by the worker
         self.screen_h = web.FALLBACK_SCREEN_H
         self.viewer = peers.Viewer(config, lambda: self.dropdown_open(awake_seconds()), lambda: self.dark, SAMPLE_S,
@@ -1123,9 +1129,10 @@ class Monitor:
             system = self.power.system_watts()
             if system is not None:
                 self.system_readings.append(system)
-        if not self.samples or now_up - self.samples[-1]["up"] >= SAMPLE_S - 0.05:
+        sampled = not self.samples or now_up - self.samples[-1]["up"] >= SAMPLE_S - 0.05
+        if sampled:
             self.sample(now, now_up)
-        delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, now_up - DELAY_WINDOW_S)
+        delay = self.delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, now_up - DELAY_WINDOW_S)
         load = self.samples[-1]["load"]
         charger_w = self.charger_w()
         disk = disk_segment(self.disk)
@@ -1133,11 +1140,21 @@ class Monitor:
         if header != self.header:
             self.header, self.header_text = header, header_line(load, delay, charger_w, disk)
             self.body = None                             # the delay section follows the menu bar item
-        if self.card_version != self.body_card_version:
-            self.body = None                             # the worker drew new cards
-        if self.body is None:
-            self.body, self.body_card_version = self.render_body(now, now_up), self.card_version
+        if sampled:
+            self.still = self.stand_still()
+            if self.dropdown_open(now_up):
+                self.wake.set()
+        drawn = self.drawn                               # one read: the worker replaces it
+        if self.body is None or drawn is not self.body_drawn:
+            self.body, self.body_drawn = drawn.body if drawn else self.plain_body(now, now_up), drawn
         self.emit(now_up)
+
+    def stand_still(self):
+        """A copy of the monitor as it stands, for the worker to draw from while the monitor moves on: its
+        readings are never changed in place, only replaced."""
+        still = copy.copy(self)
+        still.still = still.drawn = still.body_drawn = still.peer_drawn = None   # else each copy keeps every earlier one
+        return still
 
     def sample(self, now, now_up):
         """Take a reading, queue its history row and redraw the dropdown."""
@@ -1145,8 +1162,6 @@ class Monitor:
         load = os.getloadavg()[0]
         memory = memory_stats()
         heat = thermal_state()
-        ticks = cpu_ticks()
-        self.busy, self.ticks = cpu_busy_percent(self.ticks, ticks), ticks
         delay = worst_delay(self.lateness, self.probes, self.probe_started, now_up, previous["up"] if previous else now_up - SAMPLE_S)
         watts = sum(self.watt_readings) / len(self.watt_readings) if self.watt_readings else None
         system_w = sum(self.system_readings) / len(self.system_readings) if self.system_readings else None
@@ -1168,33 +1183,53 @@ class Monitor:
         self.memory, self.heat = memory, heat
         self.body = None                             # redrawn by tick()
 
-    def render_body(self, now, now_up):
-        """The worker's cards when it has drawn them; until then the same sections as plain rows."""
-        if self.card_body:
-            return self.card_body
+    def plain_body(self, now, now_up):
+        """The dropdown's sections as plain rows, until the worker has drawn the first cards."""
         try:
             return "\n".join(line for line in self.body_lines(now, now_up) if not line.startswith("| image=@")) + "\n"
         except Exception as error:  # noqa: BLE001 - keep the menu bar number whatever happens below it
             return "Monitor error: %s | size=11 %s\n" % (clean(repr(error)), MUTED)
 
-    def draw_cards(self, now, now_up, dark):
-        """Draw the dropdown as cards (cards.py) for the main loop to send. Runs in the worker."""
+    def draw_cards(self, dark):
+        """Draw the latest reading's dropdown as cards (cards.py), with the tabs over it, for the main loop
+        and the web page to show. Runs in the worker."""
         self.draw_freeze_card(dark)
-        drawn = cards.assemble(self.body_lines(now, now_up), self.drawers(now), dark)
-        if drawn is not None:
-            self.card_body = "\n".join(drawn) + "\n"
-            self.card_version += 1
+        still = self.still
+        lines = still.card_lines(dark)
+        if lines is not None:
+            self.drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", self.draw_tabs(still.own_pill()))
 
-    def draw_peer_cards(self, now, now_up, dark):
+    def draw_peer_cards(self, dark):
         """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the worker."""
-        drawn = cards.assemble(lines_for_peer(self.body_lines(now, now_up)), self.drawers(now), dark)
-        if drawn is not None:
-            report = self.report
-            self.peer_body = ("\n".join(drawn) + "\n", report.get("computed_at") if report else None)
+        still = self.still
+        lines = still.card_lines(dark, for_peer=True)
+        if lines is not None:
+            self.peer_drawn = (still, dark, still.own_pill(), "\n".join(lines) + "\n", still.report.get("computed_at") if still.report else None)
 
-    def drawn_for_peer(self):
-        """What the server sends a peer: the latest drawing, or None before the first."""
-        return self.peer_body
+    def card_lines(self, dark, for_peer=False):
+        """This reading's dropdown as SwiftBar lines with a card per section, or None without the glyph atlas."""
+        latest = self.samples[-1]
+        lines = self.body_lines(latest["t"], latest["up"])
+        return cards.assemble(lines_for_peer(lines) if for_peer else lines, self.drawers(latest["t"]), dark)
+
+    def drawn_for_peer(self, dark):
+        """What the server sends another Mac: (pill, body, summary time) of the latest reading, or of the
+        one drawn last when the worker is too busy to draw; None before the first drawing."""
+        wanted = self.still
+        self.wait_for(lambda: self.peer_drawn and not older(self.peer_drawn[0], wanted) and self.peer_drawn[1] == dark)
+        return self.peer_drawn[2:] if self.peer_drawn else None
+
+    def wait_for_cards(self):
+        """Give the worker a moment to draw the latest reading, for a page that opens after a while closed."""
+        wanted = self.still
+        self.wait_for(lambda: self.drawn and not older(self.drawn.still, wanted))
+
+    def wait_for(self, done):
+        """Have the worker draw now and wait until `done()`, FRESH_WAIT_S at most. Never on the main loop."""
+        self.wake.set()
+        give_up = time.monotonic() + FRESH_WAIT_S
+        while not done() and time.monotonic() < give_up:
+            time.sleep(0.02)
 
     def draw_freeze_card(self, dark):
         """Draw the freeze card when the summary or the appearance changed. Runs in the worker."""
@@ -1249,30 +1284,33 @@ class Monitor:
         text, colour, disk = header
         return [(text, colour)] + ([disk] if disk else [])
 
-    def draw_tabs(self):
-        """Draw the tabs again when what they show changed. Runs in the worker; the main loop sends them."""
+    def draw_tabs(self, own):
+        """The tabs' SwiftBar line with `own` as this Mac's pill, drawn again only when what they show
+        changed; None without other Macs or the glyph atlas. Runs in the worker."""
+        if self.viewer is None:
+            return None
         order = peers.tab_order(self.peer_config)
-        pills = [(name, parts) for _, name, parts in self.tab_pills()]
+        pills = [(name, parts) for _, name, parts in self.tab_pills(own)]
         selected = [key for key, _ in order].index(self.shown_key())
         key = (tuple((name, tuple(parts)) for name, parts in pills), selected, self.dark)
-        if key == self.tabs_key:
-            return
+        if self.drawn and key == self.tabs_key:
+            return self.drawn.tabs
         drawn = tabs.draw(pills, selected, self.dark)
         if drawn is None:
-            return
-        following = order[(selected + 1) % len(order)][0]
-        self.tabs_line = "| image=%s width=%d height=%d %s" % (drawn + (peers.click(following),))
+            return None
         self.tabs_key = key
+        following = order[(selected + 1) % len(order)][0]
+        return "| image=%s width=%d height=%d %s" % (drawn + (peers.click(following),))
 
     def shown_key(self):
         """The selection key of the Mac shown: peers.THIS_MAC, or the peer's index."""
         shown = self.viewer.shown if self.viewer else None
         return peers.THIS_MAC if shown is None else str(self.peer_config["peers"].index(shown))
 
-    def tab_pills(self):
-        """[(selection key, name, pill)] of every Mac in tab order. A Mac that does not answer keeps its
-        last load, in grey."""
-        viewer, own, out = self.viewer, self.own_pill(), []
+    def tab_pills(self, own):
+        """[(selection key, name, pill)] of every Mac in tab order, `own` this Mac's. A Mac that does not
+        answer keeps its last load, in grey."""
+        viewer, out = self.viewer, []
         for key, name in peers.tab_order(self.peer_config):
             parts = own if key == peers.THIS_MAC else viewer.pills.get(name)
             if key != peers.THIS_MAC and (parts is None or name in viewer.failing):
@@ -1282,12 +1320,13 @@ class Monitor:
 
     def web_state(self):
         """What the web page shows (web.Server): the tabs, the shown Mac, and each Mac's dropdown."""
-        own = self.card_body or self.body
+        drawn = self.drawn                               # one read: its pill and its cards belong together
+        own, pill_parts = (drawn.body, drawn.pill) if drawn else (self.body, self.own_pill())
         if self.viewer is None:
             return {"dark": self.dark, "shown": peers.THIS_MAC, "tabs": [], "bodies": {peers.THIS_MAC: own}, "silent": {}}
         viewer, peer_list = self.viewer, self.peer_config["peers"]
         bodies, silent, tab_list = {}, {}, []
-        for key, name, parts in self.tab_pills():
+        for key, name, parts in self.tab_pills(pill_parts):
             since = None if key == peers.THIS_MAC else viewer.failing.get(name)
             bodies[key] = own if key == peers.THIS_MAC else viewer.bodies.get(peer_list[int(key)]["name"])
             silent[key] = time.strftime("%H:%M", time.localtime(since)) if since is not None else None
@@ -1344,7 +1383,7 @@ class Monitor:
         window = now_up - DELAY_WINDOW_S
         timer = max([seconds for up, seconds in tuple(self.lateness) if up > window], default=0.0)   # a copy: the worker reads this too
         probe = worst_delay((), tuple(self.probes), self.probe_started, now_up, window)
-        lines += delay_lines(samples, now, max(timer, probe), timer, probe)
+        lines += delay_lines(samples, now, self.delay, timer, probe)
 
         # CPU load: the menu bar number, then the chip's temperature where the SMC has it and the fans where
         # the Mac has them (one card for the heat: the tabs above took the height of a card of its own)
@@ -1370,7 +1409,7 @@ class Monitor:
             "%s | font=Menlo size=12 trim=false color=%s" % (sparkline(samples, "load", now, top), colour),
             "Last 10 min · full bar = %s · 5/15 min %s · %s%s | size=11 %s" % (
                 "%d cores" % self.cores if top == self.cores else "%s (peak)" % fmt_load(peak),
-                fmt_load(load5), fmt_load(load15), "" if self.busy is None else " · %d%% busy" % self.busy, MUTED),
+                fmt_load(load5), fmt_load(load15), "" if not self.core_busy else " · %d%% busy" % round(sum(self.core_busy) / len(self.core_busy)), MUTED),
         ]
 
         # GPU, under the CPU: its 10 minutes, and beside them its cores at the one figure macOS reports
@@ -1391,7 +1430,7 @@ class Monitor:
             lines.append("Last 10 min · full bar = 100%% · peak %d%% · macOS reports the GPU as one figure | size=11 %s" % (max(readings), MUTED))
 
         lines.append("---")
-        lines += timeline_lines(self.report, latest.get("mw"), self.freeze_image)
+        lines += timeline_lines(self.report, mac_watts_shown(latest.get("w"), self.battery, latest.get("mw")), self.freeze_image)
 
         # Charger: the watts after the load in the menu bar
         if self.power:
@@ -1463,7 +1502,8 @@ class Monitor:
         if viewer is None:
             return self.body
         shown, body, failing_since = viewer.shown, viewer.body, viewer.failing_since   # one read each: the viewer writes them
-        top = (self.tabs_line or "%s | size=13 %s" % (" · ".join(name for _, name in peers.tab_order(self.peer_config)), TEXT)) + "\n"
+        top = (self.body_drawn and self.body_drawn.tabs or "%s | size=13 %s" % (
+            " · ".join(name for _, name in peers.tab_order(self.peer_config)), TEXT)) + "\n"
         if shown is None:
             return top + self.body
         if failing_since is not None:
@@ -1529,7 +1569,7 @@ class Monitor:
         """Everything slow or able to stall: other programs, the summary, the chart, the state file."""
         due = collections.defaultdict(float)
         restart_asked = 0.0
-        cards_drawn = peer_cards_drawn = float("-inf")
+        cards_drawn = float("-inf")
         peer_asks_drawn = 0
 
         def every(name, seconds, now_up):
@@ -1558,17 +1598,19 @@ class Monitor:
                     self.read_energy(now_up)
                     self.read_cores()
                 # Drawing the cards costs about 0.2 s and each send about 70 KB, which SwiftBar keeps:
-                # every few seconds only while someone looks, here or from another Mac.
-                looking_here = self.dropdown_open(now_up) and not (self.viewer and self.viewer.shown)
-                if now_up - cards_drawn >= (SAMPLE_S if looking_here else CARDS_CLOSED_S):
-                    self.draw_cards(now, now_up, self.dark)
+                # for every reading only while someone looks, here or from another Mac.
+                if self.still and (self.drawn is None or self.drawn.still is not self.still) and (
+                        self.dropdown_open(now_up) or now_up - cards_drawn >= CARDS_CLOSED_S):
+                    self.draw_cards(self.dark)
                     cards_drawn = now_up
-                if self.viewer:
-                    self.draw_tabs()
-                if self.server and self.server.asks != peer_asks_drawn and now_up - peer_cards_drawn >= PEER_DRAW_MIN_S:
-                    peer_asks_drawn = self.server.asks
-                    self.draw_peer_cards(now, now_up, self.server.dark)
-                    peer_cards_drawn = now_up
+                elif self.drawn:                         # another Mac's pill, or the Mac chosen, may have changed
+                    line = self.draw_tabs(self.drawn.pill)
+                    if line is not self.drawn.tabs:
+                        self.drawn = self.drawn._replace(tabs=line)
+                if self.server and self.still and self.server.asks != peer_asks_drawn:
+                    peer_asks_drawn, dark = self.server.asks, self.server.dark
+                    if self.peer_drawn is None or self.peer_drawn[0] is not self.still or self.peer_drawn[1] != dark:
+                        self.draw_peer_cards(dark)
                 if self.bytes_out > RESTART_AFTER_BYTES and now_up - restart_asked > RESTART_RETRY_S and (
                         self.bytes_out > RESTART_FORCED_BYTES
                         or (self.samples and self.samples[-1]["load"] < RESTART_CALM_LOAD
@@ -1587,7 +1629,8 @@ class Monitor:
                     self.web_height = web.popover_height(self.web_state(), self.screen_h)
             except Exception:  # noqa: BLE001 - a failed chore is retried on its next turn
                 pass
-            time.sleep(1)
+            self.wake.wait(1)
+            self.wake.clear()
 
     def read_energy(self, now_up):
         """GPU watts since the last reading."""

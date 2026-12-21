@@ -5,8 +5,8 @@ Each Mac's monitor answers on its own Tailscale address (100.x.y.z), never on th
   GET /dropdown?dark=1   its pill, and its dropdown as last drawn for a viewer, in the asker's appearance
   GET /chart             its larger 48-hour chart page
 A request is answered only when it comes from a Mac in the settings and carries the shared token.
-Each ask for the dropdown makes the answering Mac draw it again for the next ask, at most every few
-seconds, so it draws only as often as it is asked.
+Each ask for the dropdown makes the answering Mac draw its latest reading, so it draws only as often as
+it is asked, and the pill in the answer comes from the same reading as the dropdown.
 
 The menu bar number stays this Mac's. The dropdown starts with tabs, one per Mac, each with that Mac's
 pill (tabs.py); a click on them touches the next Mac's selection file, and the Mac whose file was
@@ -110,9 +110,9 @@ def pill_parts(value):
 
 class Server:
     """Answers the other Macs on this Mac's Tailscale address. `pill()` returns this Mac's menu bar pill as
-    [(text, colour)]; `dropdown()` returns (its dropdown as last drawn for a viewer, its summary time), or
-    None before the first drawing. `asks` counts the asks for the dropdown: the monitor draws it again when
-    it changes, in `dark`, the appearance last asked for. `chart_path` is its chart page."""
+    [(text, colour)]; `dropdown(dark)` returns (the pill, the dropdown, its summary time) of one reading, or
+    None before the first drawing. `asks` counts the asks for the dropdown: the monitor draws it when it
+    changes, in `dark`, the appearance last asked for. `chart_path` is its chart page."""
 
     def __init__(self, config, pill, dropdown, chart_path, allow_any_address=False):
         self.config = config
@@ -162,10 +162,10 @@ class Server:
                 if url.path == "/dropdown":
                     server.dark = urllib.parse.parse_qs(url.query).get("dark", ["1"])[0] != "0"
                     server.asks += 1
-                    drawn = server.dropdown()
+                    drawn = server.dropdown(server.dark)
                     if drawn is None:
                         return self.reply(503)
-                    return self.json({"name": server.config["name"], "pill": server.pill(), "body": drawn[0], "chart_at": drawn[1]})
+                    return self.json({"name": server.config["name"], "pill": drawn[0], "body": drawn[1], "chart_at": drawn[2]})
                 if url.path == "/chart":
                     try:
                         with open(server.chart_path, "rb") as f:
@@ -249,15 +249,17 @@ class Viewer:
         try:
             if whole:
                 answer = json.loads(self.fetch(peer, "/dropdown?dark=%d" % (1 if self.dark() else 0)))
-                self.bodies[name] = for_viewer(answer["body"], chart_file(name))
-                if peer == self.shown:
-                    self.body = self.bodies[name]
-                self.save_chart(peer, answer.get("chart_at"), now)
+                body = for_viewer(answer["body"], chart_file(name))
             else:
-                answer = json.loads(self.fetch(peer, "/pill"))
+                answer, body = json.loads(self.fetch(peer, "/pill")), None
             parts = pill_parts(answer.get("pill"))
             if parts:
                 self.pills[name] = parts
+            if body is not None:                 # right after its pill: they show the same reading
+                self.bodies[name] = body
+                if peer == self.shown:
+                    self.body = body
+                self.save_chart(peer, answer.get("chart_at"), now)
             self.failing.pop(name, None)
         except urllib.error.HTTPError as error:
             if error.code != 503:                # 503: it is drawing its first dropdown

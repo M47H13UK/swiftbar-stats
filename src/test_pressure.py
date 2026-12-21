@@ -85,6 +85,18 @@ for name, (hours, freezes) in want.items():
 results += [check("conditions since = first new row", s["conditions"]["since"], BB), check("conditions hours", s["conditions"]["hours"], 1 + 1200 / 3600),
             check("freezes before the new rows are not counted as unmatched", s["conditions"]["unmatched"], 0)]
 
+# ---- T3 logs a sleep as one long block: the time asleep is not a freeze
+def slept(rows, *stalls):
+    made = [dict(zip(h.COLUMNS, (float(t), 3.0, gap) + (None,) * 6)) for t, gap in rows]
+    h._intervals(made)
+    return h._awake_stalls(made, list(stalls))
+steady = [(i * 5, 5.0) for i in range(10)]                                   # awake from 0 to 45 s
+results += [check("a block that ended while nothing was recorded (a wake of a second in the night): left out",
+                  slept(steady + [(90000, None)], (13000.0, 1008915)), []),
+            check("a block over a sleep that ended with the Mac awake: only its awake part, nothing when under 2 s",
+                  slept(steady + [(1045, 5.0), (1050, 5.0)], (1046.0, 1000000), (1049.0, 1000500)), [(1049.0, 4000.0)]),
+            check("a freeze on an overloaded Mac, one late reading a minute: kept whole", slept([(0, 5.0), (60, 60.0), (121, 60.0), (180, 60.0)], (170.0, 100000)), [(170.0, 100000)])]
+
 # ---- new freezes: imported at once, summary recomputed at most once a minute
 time.sleep(1.1); log([(D + 300, 4000)], "a")
 results += [check("within a minute: cached", len(h.summary(now + 10)["timeline"]["freezes"]), 4),
@@ -453,11 +465,47 @@ before = p.Monitor(write=[].append, power=FakePower([], charging))
 before.memory, before.heat, before.core_busy = p.memory_stats(), 1, [50] * before.cores
 before.tick(time.time(), up)
 plain = before.body
-before.draw_cards(time.time(), up, True); before.tick(time.time(), up + 0.5)
+before.draw_cards(True); before.tick(time.time(), up + 0.5)
 results += [check("before the first cards: plain rows, the drawings left out", ("@cores" in plain, plain.split("\n")[0].startswith("Delay ")), (False, True)),
-            check("once the worker drew cards, the dropdown is the cards", (before.body == before.card_body, before.body.startswith("| image=")), (True, True)),
+            check("once the worker drew cards, the dropdown is the cards", (before.body == before.drawn.body, before.body.startswith("| image=")), (True, True)),
             check("the dropdown counts as open while its menu window was seen in the last 3 s", [
                 (setattr(before, "menu_windows", (count, at)), before.dropdown_open(10.0))[1] for count, at in ((1, 9.0), (0, 9.5), (1, 6.0))], [True, False, False])]
+
+# ---- one reading, one set of figures: the tab's pill, the cards and the page
+class Moving(FakePower):
+    """Watts that change with every reading, the charger's and the whole Mac's never the same."""
+    def __init__(self): self.at, self.system_w, self.state = 40.0, 70.0, dict(charging, battery_w=0.0, charging=False)
+    def watts_in(self): self.at += 7.0; return self.at
+one_reading = p.Monitor(write=[].append, power=Moving(), peer_config={
+    "name": "MacBook Pro", "address": "100.64.0.1", "port": 1, "token": "t", "peers": [{"name": "MacBook Air", "address": "100.64.0.2"}]})
+one_reading.memory, one_reading.heat = p.memory_stats(), 1
+one_reading.report = {"computed_at": 1.0, "conditions": None, "timeline": dict(tl, power=[None], power_peaks=[30.0], power_mean=20.0, power_since=tl["start"])}
+one_reading.tick(time.time(), up)
+one_reading.draw_cards(True)
+drawn_w = one_reading.samples[-1]["w"]
+one_reading.tick(time.time(), up + 5)                                  # a newer reading the worker has not drawn yet
+newer_w = one_reading.samples[-1]["w"]
+page_now = one_reading.web_state()
+own_tab = next(tab for tab in page_now["tabs"] if tab["key"] == "this")
+still_lines = [line.split(" | ")[0] for line in one_reading.drawn.still.body_lines(time.time(), up)]
+written = "%d W" % drawn_w
+results += [check("a newer reading moves the menu bar, not the tab alone: the tab keeps the cards' reading until they are drawn again",
+                  (newer_w != drawn_w, one_reading.header[0].endswith("· %dW" % newer_w), own_tab["pill"][0][0].endswith("· %dW" % drawn_w), page_now["bodies"]["this"] == one_reading.drawn.body),
+                  (True, True, True, True)),
+            check("the charger's watts, the Mac's in its bar and in the power line: one figure, and the peak never under it",
+                  (any(line.startswith("Power use %s now" % written) and "peak %s" % written in line for line in still_lines), "Charger gives %s: all of it runs the Mac" % written in still_lines,
+                   p.power_flow(drawn_w, one_reading.battery, 70.0)["segments"][0][0]), (True, True, "Mac %s · 100%%" % written)),
+            check("the Mac's watts add up with the charger's and the battery's as written; the SMC's own only on battery or without the battery's flow",
+                  [p.mac_watts_shown(*args) for args in ((60.4, {"battery_w": 10.6}, 55.0), (70.0, {"battery_w": -20.0}, 80.0), (44.0, {"battery_w": 0.3}, 52.1), (0.0, {"battery_w": -9.0}, 9.4), (44.0, None, 52.1))],
+                  [49, 90, 44.0, 9.4, 52.1]),
+            check("CPU busy: the mean of the columns beside it", any(line.endswith(" · 50% busy") for line in (lambda m: (setattr(m, "core_busy", [100, 0] * (m.cores // 2)), [l.split(" | ")[0] for l in m.body_lines(time.time(), up)])[1])(one_reading)), True),
+            check("a copy kept for drawing holds no earlier copy", [getattr(one_reading.still, name) for name in ("still", "drawn", "body_drawn", "peer_drawn")], [None] * 4)]
+one_reading.draw_peer_cards(True)
+peer_pill, peer_body, _ = one_reading.drawn_for_peer(True)
+results += [check("another Mac gets the pill of the reading its cards were drawn from", (peer_pill, peer_body.startswith("| image=")), (one_reading.still.own_pill(), True))]
+waiting = p.Monitor(write=[].append, power=False)
+began = time.monotonic(); waiting.wait_for_cards(); waited = time.monotonic() - began
+results += [check("a page that opens before anything is drawn waits a moment, not for ever", (waiting.wake.is_set(), p.FRESH_WAIT_S <= waited < p.FRESH_WAIT_S + 1), (True, True))]
 
 # ---- the whole Mac's watts: history, chart, card
 pd = tempfile.mkdtemp()
@@ -611,7 +659,7 @@ with open(chart_page, "w") as f: f.write("<p>chart</p>")
 drawn = [None]
 own = [("40 · 60W", "#30d158")]
 local = dict(good, address="127.0.0.1", port=0, peers=[{"name": "MacBook Air", "address": "127.0.0.1"}])
-server = peers.Server(local, lambda: own, lambda: drawn[0], chart_page, allow_any_address=True)
+server = peers.Server(local, lambda: own, lambda dark: drawn[0], chart_page, allow_any_address=True)
 server.bind()
 threading.Thread(target=server.httpd.serve_forever, daemon=True).start()
 port = server.httpd.server_address[1]
@@ -623,17 +671,17 @@ def ask(path, token="t0ken"):
 status_before = ask("/dropdown?dark=0")[0]
 asks_before = server.asks
 pill_answer = ask("/pill")
-drawn[0] = ("| image=PNG width=500 height=90\n", 42.0)
+drawn[0] = ([("38 · 58W", "#30d158")], "| image=PNG width=500 height=90\n", 42.0)
 status, answer = ask("/dropdown?dark=0")
 results += [check("a wrong token gets nothing, and asks for no drawing", (ask("/dropdown", "wrong")[0], ask("/pill", "wrong")[0], server.asks), (403, 403, 2)),
             check("before the first drawing: try again later; the ask counted, so the monitor draws", (status_before, asks_before), (503, 1)),
             check("the pill alone, which draws nothing", (pill_answer[0], json.loads(pill_answer[1]), server.asks >= 1), (200, {"name": "MacBook Pro", "pill": [["40 · 60W", "#30d158"]]}, True)),
-            check("the right token gets the pill, the dropdown, its summary time and the Mac's name", (status, json.loads(answer)),
-                  (200, {"name": "MacBook Pro", "pill": [["40 · 60W", "#30d158"]], "body": "| image=PNG width=500 height=90\n", "chart_at": 42.0})),
+            check("the right token gets the dropdown with the pill of the same reading, not the newest, its summary time and the Mac's name", (status, json.loads(answer)),
+                  (200, {"name": "MacBook Pro", "pill": [["38 · 58W", "#30d158"]], "body": "| image=PNG width=500 height=90\n", "chart_at": 42.0})),
             check("the asker's appearance is kept for the next drawing", server.dark, False),
             check("the chart page", ask("/chart"), (200, b"<p>chart</p>")),
             check("anything else: not found", ask("/other")[0], 404)]
-stranger = peers.Server(dict(local, peers=[{"name": "Other", "address": "100.64.0.9"}]), lambda: own, lambda: drawn[0], chart_page, allow_any_address=True)
+stranger = peers.Server(dict(local, peers=[{"name": "Other", "address": "100.64.0.9"}]), lambda: own, lambda dark: drawn[0], chart_page, allow_any_address=True)
 results.append(check("the right token from an address not in the settings gets nothing", stranger.authorised("127.0.0.1", "Bearer t0ken"), False))
 server.httpd.shutdown()
 results.append(check("a peer's pill is kept only as (text, colour) segments", [peers.pill_parts(v) for v in (
@@ -717,15 +765,15 @@ results += [check("no answer: since when, kept across failures, the last dropdow
 tabber = p.Monitor(write=[].append, power=False, peer_config=one)
 tabber.header = ("40 · 60W", p.GREEN, None)
 tabber.viewer.pills = {"MacBook Air": [("2.3", "#30d158")]}
-tabber.draw_tabs()
-own_tabs = (tabber.tabs_key[0], tabber.tabs_key[1], tabber.tabs_line.split(" width=")[1].split(" ", 2)[2])
-first_line = tabber.tabs_line
-tabber.draw_tabs()
-unchanged = tabber.tabs_line is first_line
+tab_pill = tabber.own_pill()
+first_line = tabber.draw_tabs(tab_pill)
+own_tabs = (tabber.tabs_key[0], tabber.tabs_key[1], first_line.split(" width=")[1].split(" ", 2)[2])
+tabber.drawn = tabber.body_drawn = p.Drawn(None, tab_pill, "OWN\n", first_line)
+unchanged = tabber.draw_tabs(tab_pill) is first_line
 tabber.viewer.shown = one["peers"][0]
 tabber.viewer.failing = {"MacBook Air": time.mktime((2026, 12, 9, 22, 5, 0, 0, 0, -1))}
-tabber.draw_tabs()
-silent_tabs = (tabber.tabs_key[0][0], tabber.tabs_key[1], tabber.tabs_line.split("param1=")[1].split()[0])
+silent_strip = tabber.draw_tabs(tab_pill)
+silent_tabs = (tabber.tabs_key[0][0], tabber.tabs_key[1], silent_strip.split("param1=")[1].split()[0])
 results += [check("tabs: the Air, then this Mac, chosen; each with its pill; a click shows the next, the Air",
                   own_tabs, ((("MacBook Air", (("2.3", "#30d158"),)), ("MacBook Pro", (("40 · 60W", p.GREEN),))), 1,
                              "bash=/usr/bin/touch param1=%s terminal=false" % peers.select_file("0"))),
@@ -741,7 +789,7 @@ tabber.viewer.body = None
 waiting_view = tabber.dropdown().split("\n")[1].split(" | ")[0]
 tabber.viewer.shown = None
 own_view = tabber.dropdown().split("\n")
-results += [check("the dropdown: the tabs, then this Mac's", (own_view[0] == tabber.tabs_line, own_view[1:]), (True, ["OWN", ""])),
+results += [check("the dropdown: the tabs, then this Mac's", (own_view[0] == first_line, own_view[1:]), (True, ["OWN", ""])),
             check("then the Air's while it is shown", air_view[1:], ["AIR", ""]),
             check("the Air not answering: since when, above its last dropdown", (silent_view[1].split(" | ")[0], silent_view[2]),
                   ("MacBook Air has not answered since 22:05 · its last readings below", "AIR")),
@@ -873,7 +921,7 @@ results += [check("viewer: with the page closed and this Mac shown, the Air's pi
 
 state_mac = p.Monitor(write=[].append, power=False, peer_config=dict(good, port=1))
 state_mac.header = ("40 · 60W", p.GREEN, None)
-state_mac.card_body = "OWN\n"
+state_mac.drawn = p.Drawn(None, state_mac.own_pill(), "OWN\n", None)
 state_mac.viewer.pills = {"MacBook Air": [("2.3", "#30d158")]}
 state_mac.viewer.bodies = {"MacBook Air": "AIR\n"}
 state_mac.viewer.failing = {"MacBook Air": time.mktime((2026, 12, 10, 9, 5, 0, 0, 0, -1))}
