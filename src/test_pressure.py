@@ -507,6 +507,16 @@ waiting = p.Monitor(write=[].append, power=False)
 began = time.monotonic(); waiting.wait_for_cards(); waited = time.monotonic() - began
 results += [check("a page that opens before anything is drawn waits a moment, not for ever", (waiting.wake.is_set(), p.FRESH_WAIT_S <= waited < p.FRESH_WAIT_S + 1), (True, True))]
 
+# ---- a restart keeps every reading
+saved_state, p.STATE_FILE = p.STATE_FILE, tempfile.mkdtemp() + "/state.json"
+one_reading.tick(time.time(), up + 10)
+try: one_reading.stop()
+except SystemExit as stopped: stop_code = stopped.code
+next_run = p.Monitor(write=[].append, power=False)
+next_run.samples = json.load(open(p.STATE_FILE))["samples"]
+p.STATE_FILE = saved_state
+results += [check("stopped for a restart: every reading up to the last is saved, so the 10-minute graphs get no hole", (stop_code, len(next_run.samples), next_run.samples[-1]["w"]), (0, 3, one_reading.samples[-1]["w"]))]
+
 # ---- the whole Mac's watts: history, chart, card
 pd = tempfile.mkdtemp()
 saved = (h.DATA_DIR, h.STATE_FILE, h.STALLS_FILE, h.STALL_LOG)

@@ -44,6 +44,7 @@ import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -1090,6 +1091,7 @@ class Monitor:
     def run(self):
         os.makedirs(STATE_DIR, exist_ok=True)
         self.restore()
+        signal.signal(signal.SIGTERM, self.stop)
         self.cpu_power = cores.CpuPower(clock=awake_seconds)
         self.cpu_power.start()
         targets = [self.probe_loop, self.writer_loop, self.worker_loop, self.window_loop]
@@ -1593,7 +1595,7 @@ class Monitor:
                         save_text(CHART_PAGE, chart.page(report.get("page") or report["timeline"], LOAD_GREEN_MAX, LOAD_ORANGE_MAX, DELAY_ORANGE_S, DELAY_RED_S))
                     self.report = report
                 if every("persist", PERSIST_S, now_up):
-                    save_text(STATE_FILE, json.dumps({"boot": boot_id(), "samples": self.samples}, separators=(",", ":")))
+                    self.save_samples()
                 if every("cores", SAMPLE_S, now_up):
                     self.read_energy(now_up)
                     self.read_cores()
@@ -1653,6 +1655,18 @@ class Monitor:
 
     # ----- restart continuity -----
 
+    def save_samples(self):
+        """Keep the last 10 minutes of readings for the next run (restore)."""
+        save_text(STATE_FILE, json.dumps({"boot": boot_id(), "samples": self.samples}, separators=(",", ":")))
+
+    def stop(self, *_):
+        """SIGTERM: SwiftBar restarts the plugin every so often (RESTART_AFTER_BYTES). Saving first keeps up
+        to a minute of readings, which would otherwise leave a hole in the 10-minute graphs."""
+        try:
+            self.save_samples()
+        finally:
+            raise SystemExit(0)
+
     def restore(self):
         """Pick up the last 10 minutes of readings from the previous run, if this is the same boot."""
         try:
@@ -1669,7 +1683,7 @@ class Monitor:
 
 
 def save_text(path, text):
-    tmp = "%s.%d.tmp" % (path, os.getpid())
+    tmp = "%s.%d-%d.tmp" % (path, os.getpid(), threading.get_ident())   # the worker and stop() may save at once
     with open(tmp, "w") as f:
         f.write(text)
     os.replace(tmp, path)
