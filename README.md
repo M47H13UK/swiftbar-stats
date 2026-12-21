@@ -2,11 +2,17 @@
 
 Menu bar stats for Apple silicon Macs, as [SwiftBar](https://github.com/swiftbar/SwiftBar) plugins.
 
-<img src="docs/dropdown.png" alt="The dropdown: fans, delay, CPU load with per-core use, GPU, 48 hours of load and power use, charger, RAM" width="500">
+<img src="docs/dropdown.png" alt="The dropdown, with example data: how the Mac is doing and the busiest job, CPU load with per-core use, speed, temperature and fans, the jobs using the CPU, 48 hours of load, power and battery, the battery, RAM and disk" width="500">
 
-- **Menu bar:** one item. CPU load, coloured by how late the Mac runs small jobs (the delay you feel), with the charger's watts while plugged in. Under 30 GB of free disk space, the free space joins the end of the pill in its own colour: orange, red under 15 GB.
+- **Menu bar:** one item. CPU load, coloured by how late the Mac runs small jobs (the delay you feel), with the charger's watts while plugged in. Two more parts join the end of the pill, each in its own colour, when they need a look: the battery's level from 20% down while it empties (orange, red from 10%), and the free disk space under 30 GB (orange, red under 15 GB).
 - **Click for a pop-over, right-click for the menu:** a click on the menu bar item opens the stats as a small page in SwiftBar's pop-over. In it the tabs switch without closing it, what you can click shows a hand pointer and lifts slightly, and the 48-hour chart opens inside it (‹ Back returns). Click anywhere outside to close it. A right click opens the same stats as a native macOS menu.
-- **Dropdown:** delay, CPU load with each core's use, chip temperature, fans and watts, GPU, the last 48 hours of load and of the whole Mac's power use, where the charger's power goes (the Mac, the battery), RAM pressure, swap and free disk space, top processes, and which slow-down makes T3 freeze.
+- **Dropdown:**
+  - how the Mac is doing, the worst thing first (late, low battery, short of memory, hot, busy, or fine), and the busiest job;
+  - CPU load, what waits for a core, each core's use, the cores' real speed (orange when they are busy but held back by heat or power), temperature, fans, and 10 minutes of CPU and GPU use on one scale;
+  - the jobs using the CPU: the tool (tests, typecheck, a build, an app), the Git branch it works in, its cores and memory;
+  - the last 48 hours of load, the whole Mac's power use and the battery, on scales that fit what happened, with the time the Mac slept shaded and each T3 freeze marked;
+  - the battery: how long it lasts at the last 10 minutes' use, or where the charger's power goes;
+  - RAM pressure, swapping and free disk space, and, when T3 froze, which slow-down makes it freeze.
 - **ⓘ on every card:** rest the pointer on a card's ⓘ for what its numbers mean and how they are measured (in the native menu, anywhere on the card).
 - **History stays on the Mac:** 8 days of readings in `data/pressure/` (not in git). Click the 48-hour card for larger charts with a pointer readout: swipe sideways or drag to go back 7 days, pinch to zoom.
 - Draws everything in-process, so the number keeps updating when the Mac is too overloaded to start programs.
@@ -20,7 +26,7 @@ git clone https://github.com/M47H13UK/swiftbar-stats.git "$HOME/Library/Applicat
 "$HOME/Library/Application Support/SwiftBar/bin/setup"
 ```
 
-The repo must live at that path. If SwiftBar already made the folder, move it aside first. `bin/setup` prints the one sudoers line that lets the plugin read Apple's CPU watts (`powermetrics`); everything else works without it. The T3 freeze markers only appear with [T3 Code](https://github.com/pingdotgg/t3code) installed.
+The repo must live at that path. If SwiftBar already made the folder, move it aside first. `bin/setup` prints the one sudoers line that lets the plugin read Apple's CPU watts and speed (`powermetrics`); everything else works without it. A job in a repository under Documents, Desktop or Downloads shows its branch only when SwiftBar may read that folder (System Settings, Privacy & Security, Files and Folders); without it a worktree goes by its folder's name, and the plugin never brings up the question itself. The T3 freeze markers only appear with [T3 Code](https://github.com/pingdotgg/t3code) installed.
 
 ## See another Mac's stats
 

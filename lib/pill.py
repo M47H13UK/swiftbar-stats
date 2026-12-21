@@ -16,7 +16,7 @@ import zlib
 BASE = os.path.expanduser("~/Library/Application Support/SwiftBar")
 HELPER = os.path.join(BASE, "bin", "pill")
 ATLAS_FILE = os.path.join(BASE, "data", "pill-atlas.json")
-ATLAS_VERSION = 8   # keep in step with atlasVersion in src/pill.swift
+ATLAS_VERSION = 9   # keep in step with atlasVersion in src/pill.swift
 
 INK = (28, 28, 30)
 PAD_X = 8     # px at 2x = 4 pt either side

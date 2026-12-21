@@ -5,7 +5,7 @@
 
 import AppKit
 
-let atlasVersion = 8  // keep in step with ATLAS_VERSION in lib/pill.py
+let atlasVersion = 9  // keep in step with ATLAS_VERSION in lib/pill.py
 let scale: CGFloat = 2
 let padPx = 4  // room for glyph overhang on each side
 
@@ -49,17 +49,18 @@ func glyphs(_ characters: String, font: NSFont, heightPt: CGFloat) -> [String: A
     return result
 }
 
-// Menu bar pill: 11 pt semibold on a 16 pt tall pill. Load with delay and charger ("600 · 2s · 54W"), then free disk space when low ("9.5 GB").
+// Menu bar pill: 11 pt semibold on a 16 pt tall pill. Load with delay and charger ("600 · 2s · 54W"), then, when low, the battery ("14%")
+// and the free disk space ("9.5 GB").
 let pillHeightPt: CGFloat = 16
-let pillGlyphs = glyphs("0123456789. GBT·smW", font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), heightPt: pillHeightPt)
+let pillGlyphs = glyphs("0123456789. GBT·smW%", font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), heightPt: pillHeightPt)
 
-// Image labels: 9 pt medium on a 12 pt line. The chart's axis (digits, weekdays, "now") and the core
-// columns' group names and watts ("Super ≈20 W"), so every letter is drawn.
+// Image labels: 9 pt medium on a 12 pt line. The charts' axes and legends ("Mon 21", "GPU 7% · 0.6 W") and
+// the core columns' group names, so every letter is drawn.
 let smallHeightPt: CGFloat = 12
 let smallGlyphs = glyphs("0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.%·≈", font: .monospacedDigitSystemFont(ofSize: 9, weight: .medium), heightPt: smallHeightPt)
 
 // Card text (lib/cards.py): the dropdown's sections are drawn as bordered cards, every line in them
-// from these four fonts. Printable ASCII and the few other characters the monitor writes.
+// from these three fonts. Printable ASCII and the few other characters the monitor writes.
 let cardCharacters = String((32...126).map { Character(UnicodeScalar($0)!) }) + "·×≈▼–…°"
 func cardFont(_ font: NSFont, lineHeightPt: CGFloat) -> [String: Any] {
     ["height": Int(lineHeightPt * scale), "glyphs": glyphs(cardCharacters, font: font, heightPt: lineHeightPt)]
@@ -72,7 +73,6 @@ let atlas: [String: Any] = [
     "head": cardFont(.monospacedDigitSystemFont(ofSize: 13, weight: .semibold), lineHeightPt: 18),
     "text": cardFont(.monospacedDigitSystemFont(ofSize: 12, weight: .regular), lineHeightPt: 17),
     "note": cardFont(.monospacedDigitSystemFont(ofSize: 11, weight: .regular), lineHeightPt: 15),
-    "mono": cardFont(NSFont(name: "Menlo", size: 12) ?? .monospacedSystemFont(ofSize: 12, weight: .regular), lineHeightPt: 17),
 ]
 let json = try JSONSerialization.data(withJSONObject: atlas, options: [.sortedKeys])
 FileHandle.standardOutput.write(json)

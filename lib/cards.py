@@ -3,9 +3,8 @@
 The monitor writes each section as plain SwiftBar lines (pressure_monitor.body_lines), the form its
 checks read. assemble() turns every section into one card: its heading, text, notes, 10-minute bars
 (the lines of ▁▂▃ blocks) and drawings (lines `| image=@name`, drawn by the given drawers), inside a
-rounded border. A drawing line with `beside=true` sits on the same row as the line before it, to its
-right: after a row of bars, bottoms level; after a line of text, on that line in its font (a second
-colour on a heading). A line with a submenu stays a native menu row after its card, and a card takes its section's
+rounded border. A drawing line with `beside=true` sits on the line of text before it, to its right and in
+its font (a second colour on a heading). A line with a submenu stays a native menu row after its card, and a card takes its section's
 first click action (href= or bash=), so the whole card is the button. A card also takes its section's
 first tooltip= and then carries an ⓘ at its top right: macOS shows the tooltip while the pointer rests
 anywhere on the card, since a menu item is one image.
@@ -19,17 +18,16 @@ WIDTH = 500                          # pt: the card, and so the dropdown's width
 PAD_X, PAD_Y = 12, 7                 # pt inside the border
 MARGIN = 3                           # pt of clear space above and below each card
 RADIUS, BORDER = 8, 1                # pt
-BAR_W, BAR_GAP, BAR_H = 6, 1, 14     # pt: one bar per character of a 10-minute line
-BUTTON_H = 22                        # pt: a row that is the card's action, drawn as a button
+BAR_GAP, BAR_H = 1, 14               # pt: a 10-minute line has one bar per character, together as wide as the card
 DRAWING_GAP = 3                      # pt above and below a drawing
-BESIDE_GAP = 18                      # pt between a row and a drawing beside it
+BESIDE_GAP = 18                      # pt between a line of text and a drawing beside it
 INFO_D = 13                          # pt: the ⓘ's diameter
 INFO_GAP = 8                         # pt kept clear between the heading and the ⓘ
 INFO_COLOUR = (142, 142, 147)        # readable on both the light and the dark card
 BLOCKS = "▁▂▃▄▅▆▇█"
 ACTION_KEYS = ("href", "bash", "param1", "param2", "param3", "terminal", "webview", "webvieww", "webviewh")
-COLOURS = {True: {"card": (30, 30, 32), "edge": (74, 74, 78), "button": (58, 58, 60), "text": (242, 242, 247)},
-           False: {"card": (250, 250, 252), "edge": (200, 200, 206), "button": (229, 229, 234), "text": (29, 29, 31)}}
+COLOURS = {True: {"card": (30, 30, 32), "edge": (74, 74, 78), "text": (242, 242, 247)},
+           False: {"card": (250, 250, 252), "edge": (200, 200, 206), "text": (29, 29, 31)}}
 CACHE_SIZE = 32
 
 _cache = {}
@@ -76,7 +74,7 @@ def render(lines, drawers, dark, atlas):
     for item in items:
         if item["kind"] == "note":
             item["lines"] = _wrap(item["text"], atlas["note"], inner)
-        elif item["kind"] in ("head", "text", "mono"):
+        elif item["kind"] in ("head", "text"):
             room = (INFO_D + INFO_GAP) * SCALE if info and item is items[0] else 0
             if item.get("beside"):
                 room += (item["beside"]["width"] + BESIDE_GAP) * SCALE
@@ -90,7 +88,7 @@ def render(lines, drawers, dark, atlas):
         _info_icon(canvas, (WIDTH - PAD_X - INFO_D / 2) * SCALE, y + first_h / 2, colours["card"])
     for item in items:
         kind = item["kind"]
-        if kind in ("head", "text", "note", "mono"):
+        if kind in ("head", "text", "note"):
             font = atlas[kind]
             for text in item["lines"]:
                 canvas.text(left, y, text, item["colour"], font)
@@ -101,25 +99,12 @@ def render(lines, drawers, dark, atlas):
                 drawers[beside["name"]][1](chart.View(canvas, x, y - font["height"], beside["width"] * SCALE, font["height"], font), dark)
         elif kind == "bars":
             row = _height(item, atlas) - DRAWING_GAP * SCALE
+            step = (inner + BAR_GAP * SCALE) / len(item["text"])
             for i, character in enumerate(item["text"]):
                 if character in BLOCKS:
-                    x = left + i * (BAR_W + BAR_GAP) * SCALE
                     bar = round((BLOCKS.index(character) + 1) / len(BLOCKS) * BAR_H * SCALE)
-                    canvas.fill(x, y + row - bar, x + BAR_W * SCALE, y + row, item["colour"] + (255,))
-            beside = item.get("beside")
-            if beside and beside["name"] in drawers:          # bottoms lined up with the bars'
-                x = left + (len(item["text"]) * (BAR_W + BAR_GAP) + BESIDE_GAP) * SCALE
-                drawers[beside["name"]][1](chart.View(canvas, x, y + row - beside["height"] * SCALE, beside["width"] * SCALE,
-                                                      beside["height"] * SCALE, atlas["small"]), dark)
+                    canvas.fill(left + round(i * step), y + row - bar, left + round((i + 1) * step) - BAR_GAP * SCALE, y + row, item["colour"] + (255,))
             y += row + DRAWING_GAP * SCALE
-        elif kind == "button":
-            font = atlas["note"]
-            width = canvas.text_width(item["text"], font) + 16 * SCALE
-            top = y + 3 * SCALE
-            canvas.fill(left, top, left + width, top + (BUTTON_H - 6) * SCALE, colours["edge"] + (255,))
-            canvas.fill(left + SCALE, top + SCALE, left + width - SCALE, top + (BUTTON_H - 7) * SCALE, colours["button"] + (255,))
-            canvas.text(left + 8 * SCALE, top + SCALE // 2, item["text"], colours["text"], font, under=colours["button"])
-            y += BUTTON_H * SCALE
         elif kind == "drawing":
             y += DRAWING_GAP * SCALE
             if item["name"] in drawers:
@@ -214,12 +199,8 @@ def _item(line, first, atlas, dark):
     if image.startswith("@"):
         return {"kind": "drawing", "name": image, "width": int(params["width"]), "height": int(params["height"]),
                 "beside": params.get("beside") == "true"}
-    if params.get("font") == "Menlo":
-        if text.strip() and set(text) <= set(BLOCKS + " ") and "bash" not in params:
-            return {"kind": "bars", "text": text, "colour": colour}
-        return {"kind": "mono", "text": _known(text, atlas["mono"]), "colour": colour}
-    if ("bash" in params or "href" in params) and not first:
-        return {"kind": "button", "text": _known(text, atlas["note"])}
+    if text and set(text) <= set(BLOCKS + " "):
+        return {"kind": "bars", "text": text, "colour": colour}
     kind = "head" if first else "note" if params.get("size") == "11" else "text"
     return {"kind": kind, "text": _known(text, atlas[kind]), "colour": colour}
 
@@ -264,12 +245,10 @@ def _wrap(text, font, width):
 
 def _height(item, atlas):
     kind = item["kind"]
-    if kind in ("head", "text", "note", "mono"):
+    if kind in ("head", "text", "note"):
         return atlas[kind]["height"] * len(item["lines"])
     if kind == "bars":
-        return (max(BAR_H, item["beside"]["height"] if item.get("beside") else 0) + DRAWING_GAP) * SCALE
-    if kind == "button":
-        return BUTTON_H * SCALE
+        return (BAR_H + DRAWING_GAP) * SCALE
     return (item["height"] + 2 * DRAWING_GAP) * SCALE
 
 

@@ -1,13 +1,8 @@
-"""Load and power timelines for the SwiftBar dropdown, drawn in-process.
+"""What the dropdown's drawings share, and the larger chart page.
 
-draw():       bars show the highest load in each time bucket, coloured by load band. A thin line above
-              the bars shows where the delay reached a second or more, and markers above that show
-              when T3 froze.
-draw_power(): bars show the whole Mac's average watts in each bucket, with a faint top up to the
-              highest reading in it, on the same time axis as draw(), to sit under it in one card.
-Labels are drawn from the glyph atlas in lib/pill.py.
-
-page() gives both timelines as an HTML page with a pointer readout, for SwiftBar's web view.
+Canvas and View: the pixels the cards are drawn on. load_top(), power_top(), midnights() and time_axis(): the
+scales and the time axis of the 48-hour chart, which lib/panels.py draws. page(): load, power and T3's
+freezes over 7 days as an HTML page with a pointer readout, for SwiftBar's web view.
 """
 
 import base64
@@ -18,128 +13,25 @@ import time
 import pill
 
 SCALE = 2                            # pixels per point
-LEFT, RIGHT = 27, 9                  # pt: room for the load labels, and for half the "now" label
+LEFT, RIGHT = 27, 9                  # pt: room for the scale labels, and for half the "now" label
 PLOT_W = 432                         # pt: 9 pt per hour over 48 hours
-MARKER_H, DELAY_H, PLOT_H, AXIS_H = 10, 5, 60, 15   # freeze markers, delay line, bars, time axis
-WIDTH = LEFT + PLOT_W + RIGHT        # pt, for the menu item's width= and height=
-HEIGHT = MARKER_H + DELAY_H + PLOT_H + AXIS_H
-BARE_HEIGHT = HEIGHT - AXIS_H + 1    # draw() without its time axis, when draw_power()'s sits under it
-POWER_PAD, POWER_PLOT_H = 6, 32      # pt: room for the top scale label, and the power bars
-POWER_HEIGHT = POWER_PAD + POWER_PLOT_H + AXIS_H
-LOAD_CAP = 1000                      # higher loads are drawn at full height
+AXIS_H = 15                          # pt under the last plot for the time labels
+WIDTH = LEFT + PLOT_W + RIGHT        # pt
 NOTICE_S = 5                         # T3 shows a notice for a freeze this long
 
-GREEN, ORANGE, RED = (48, 209, 88), (255, 159, 10), (255, 69, 58)
 POWER = {True: (99, 230, 226), False: (0, 150, 140)}               # mint on the dark menu and the light one
 POWER_PEAK_ALPHA = 90                # the faint top of a power bar, up to the bucket's highest reading
 POWER_STEPS = (10, 20, 30, 40, 60, 80, 100, 120, 150, 200, 250, 300, 400)   # W at the plot's top edge
+LOAD_STEPS = (10, 20, 30, 40, 60, 80, 100, 120, 150, 200, 300, 400, 600, 800, 1000, 1500, 2000)   # load at the plot's top edge
+LOAD_ROOM = 1.2                      # the load plot reaches at least this many times the core count
 LABEL = (142, 142, 147)              # readable on both the light and the dark menu
 LABEL_GAP = 8                        # px kept clear between two axis labels
 
 
-def render(timeline, green_max, orange_max, delay_orange, delay_red, dark=True):
-    """Base64 PNG of `timeline` (see pressure_history._timeline) on its own, or None if the atlas is unavailable."""
-    atlas = pill.load_atlas()
-    if atlas is None:
-        return None
-    canvas = Canvas(WIDTH * SCALE, HEIGHT * SCALE, atlas["small"])
-    draw(canvas, timeline, green_max, orange_max, delay_orange, delay_red, dark)
-    return canvas.png_base64()
-
-
-def draw(canvas, timeline, green_max, orange_max, delay_orange, delay_red, dark=True, axis=True):
-    """Draw `timeline` on `canvas` (a Canvas, or a View of one WIDTH by HEIGHT pt). Loads up to
-    `green_max` are green and up to `orange_max` orange; delays from `delay_orange` seconds are marked
-    orange and from `delay_red` red. Without `axis`, no time labels: BARE_HEIGHT pt, for a card whose
-    power chart below carries them."""
-    start, end = timeline["start"], timeline["end"]
-    left, top = LEFT * SCALE, (MARKER_H + DELAY_H) * SCALE
-    right, bottom = left + PLOT_W * SCALE, top + PLOT_H * SCALE
-    ink = (255, 255, 255) if dark else (0, 0, 0)
-
-    def x_of(t):
-        return left + round((t - start) / (end - start) * (right - left))
-
-    def y_of(load):
-        return bottom - round(_height_fraction(load, green_max, orange_max) * (bottom - top))
-
-    # Load scale: a dashed line and a label at each band limit and at the cap.
-    for load in (green_max, orange_max, LOAD_CAP):
-        y = y_of(load)
-        for x in range(left, right, 12):
-            canvas.fill(x, y, min(x + 6, right), y + SCALE, LABEL + (80,))
-        label = "%d" % load
-        canvas.text(left - 3 * SCALE - canvas.text_width(label), y + 1 - canvas.line_height // 2, label, LABEL)
-
-    _midnight_lines(canvas, start, end, x_of, bottom)
-
-    # Bars: one per clock-aligned bucket, clipped to the window. Above each, the delay if it was notable.
-    bucket_s = timeline["bucket_s"]
-    marker_bottom = MARKER_H * SCALE
-    for i, (peak, delay) in enumerate(zip(timeline["peaks"], timeline["delays"])):
-        bucket = timeline["first_bucket"] + i * bucket_s
-        x0, x1 = x_of(max(bucket, start)), x_of(min(bucket + bucket_s, end))
-        if peak is not None:
-            color = GREEN if peak <= green_max else ORANGE if peak <= orange_max else RED
-            canvas.fill(x0, min(y_of(peak), bottom - SCALE), x1, bottom, color + (255,))
-        if delay is not None and delay >= delay_orange:
-            color = ORANGE if delay < delay_red else RED
-            canvas.fill(x0, marker_bottom + SCALE, x1, marker_bottom + 4 * SCALE, color + (255,))
-    canvas.fill(left, bottom, right, bottom + SCALE, LABEL + (170,))
-
-    # Freezes: a triangle for one T3 gave a notice for, a short tick for a shorter one.
-    tip = marker_bottom - SCALE
-    for t, seconds in sorted(timeline["freezes"], key=lambda freeze: freeze[1]):
-        x = x_of(t)
-        if seconds >= NOTICE_S:
-            for row in range(12):
-                half = (12 - row) * 7 // 12
-                canvas.fill(x - half, tip - 12 + row, x + half + 1, tip - 11 + row, ink + (255,))
-        else:
-            canvas.fill(x, tip - 7, x + SCALE, tip, ink + (150,))
-
-    if axis:
-        _time_axis(canvas, start, end, x_of, left, right, bottom)
-
-
-def draw_power(canvas, timeline, dark=True):
-    """Draw the whole Mac's watts from `timeline` on `canvas` (a Canvas, or a View of one WIDTH by
-    POWER_HEIGHT pt): a solid bar to each bucket's average and a faint top to its highest reading, on
-    draw()'s time axis. It has no button of its own: it sits under draw()'s chart, whose button serves both."""
-    start, end = timeline["start"], timeline["end"]
-    left, top = LEFT * SCALE, POWER_PAD * SCALE
-    right, bottom = left + PLOT_W * SCALE, top + POWER_PLOT_H * SCALE
-    ceiling = power_top(timeline["power_peaks"])
-    colour = POWER[dark]
-
-    def x_of(t):
-        return left + round((t - start) / (end - start) * (right - left))
-
-    def y_of(watts):
-        return bottom - round(min(watts, ceiling) / ceiling * (bottom - top))
-
-    for watts in (ceiling // 2, ceiling):
-        y = y_of(watts)
-        for x in range(left, right, 12):
-            canvas.fill(x, y, min(x + 6, right), y + SCALE, LABEL + (80,))
-        label = "%d" % watts
-        canvas.text(left - 3 * SCALE - canvas.text_width(label), y + 1 - canvas.line_height // 2, label, LABEL)
-
-    _midnight_lines(canvas, start, end, x_of, bottom)
-
-    bucket_s = timeline["bucket_s"]
-    for i, (average, peak) in enumerate(zip(timeline["power"], timeline["power_peaks"])):
-        if average is None:
-            continue
-        bucket = timeline["first_bucket"] + i * bucket_s
-        x0, x1 = x_of(max(bucket, start)), x_of(min(bucket + bucket_s, end))
-        y = min(y_of(average), bottom - SCALE)
-        if peak is not None and y_of(peak) < y:
-            canvas.fill(x0, y_of(peak), x1, y, colour + (POWER_PEAK_ALPHA,))
-        canvas.fill(x0, y, x1, bottom, colour + (255,))
-    canvas.fill(left, bottom, right, bottom + SCALE, LABEL + (170,))
-
-    _time_axis(canvas, start, end, x_of, left, right, bottom)
+def load_top(peaks, cores):
+    """The load at the plot's top edge: room for every core, and for the highest load recorded."""
+    highest = max([load for load in peaks if load is not None] + [cores * LOAD_ROOM])
+    return next((step for step in LOAD_STEPS if step >= highest), LOAD_STEPS[-1])
 
 
 def power_top(peaks):
@@ -148,14 +40,9 @@ def power_top(peaks):
     return next((step for step in POWER_STEPS if step >= highest), POWER_STEPS[-1])
 
 
-def _midnight_lines(canvas, start, end, x_of, bottom):
-    for t in _midnights(start, end):
-        canvas.fill(x_of(t), 0, x_of(t) + SCALE, bottom, LABEL + (110,))
-
-
-def _time_axis(canvas, start, end, x_of, left, right, bottom):
+def time_axis(canvas, start, end, x_of, left, right, bottom):
     """"now" first, then days, then hours; a label that would touch an earlier one is left out."""
-    midnights = list(_midnights(start, end))
+    days = list(midnights(start, end))
     axis_y = bottom + 3 * SCALE
     taken = []
 
@@ -170,24 +57,15 @@ def _time_axis(canvas, start, end, x_of, left, right, bottom):
         canvas.text(x, axis_y, text, LABEL)
 
     label_at(right, "now", tick=False)
-    for t in midnights:
+    for t in days:
         label_at(x_of(t), time.strftime("%a %d", time.localtime(t)).replace(" 0", " "))
     for hours in (12, 6, 18):
-        for t in midnights + [midnights[0] - 86400 if midnights else end]:
+        for t in days + [days[0] - 86400 if days else end]:
             if start < t + hours * 3600 < end:
                 label_at(x_of(t + hours * 3600), "%02d" % hours)
 
 
-def _height_fraction(load, green_max, orange_max):
-    """Share of the plot height for `load`. Each band gets a third, so the calm band stays readable."""
-    if load <= green_max:
-        return load / green_max / 3
-    if load <= orange_max:
-        return (1 + (load - green_max) / (orange_max - green_max)) / 3
-    return (2 + min(1.0, (load - orange_max) / (LOAD_CAP - orange_max))) / 3
-
-
-def _midnights(start, end):
+def midnights(start, end):
     """Local midnights strictly inside the window."""
     day = time.localtime(start)
     offset = 1
@@ -201,11 +79,10 @@ def _midnights(start, end):
 
 
 class Canvas:
-    """RGBA pixels, top row first, of one of two kinds. Transparent (`background` None: the chart as its
-    own image): everything is drawn opaque-over-transparent, so nothing blends. Or filled with one
+    """RGBA pixels, top row first, of one of two kinds. Transparent (`background` None: the tabs,
+    lib/tabs.py): everything is drawn opaque-over-transparent, so nothing blends. Or filled with one
     `background` colour (a card): see-through colours are mixed with it as they are drawn, and text
-    comes from glyph runs already mixed with the colour under them, so it draws by copying slices.
-    Shared with core_chart.py and cards.py."""
+    comes from glyph runs already mixed with the colour under them, so it draws by copying slices."""
 
     def __init__(self, width, height, font, background=None):
         self.width, self.height = width, height
@@ -334,15 +211,18 @@ class View:
         self.canvas.text(x + self.x, y + self.y, text, rgb, font or self.font, under)
 
 
-def page(timeline, green_max, orange_max, delay_orange, delay_red):
-    """A self-contained HTML page of the timelines with a pointer readout (time, load, delay, freezes, watts).
-    A sideways swipe or a drag scrolls back through `timeline` (the summary's 7-day "page"), a pinch zooms."""
+def page(timeline, cores, load_limits, delay_limits):
+    """A self-contained HTML page of `timeline` (the summary's 7-day "page") with a pointer readout: time, load,
+    delay, freezes, watts, battery. A sideways swipe or a drag scrolls back, a pinch zooms. `load_limits` and
+    `delay_limits` are the highest load still green and still orange, and the seconds of delay marked orange
+    and red."""
     data = {"firstMinute": timeline["first_minute"], "minutes": timeline["minutes"],
             "delays": timeline["minute_delays"], "end": timeline["end"],
             "power": timeline["minute_power"], "powerCounts": timeline["minute_power_counts"],
             "powerPeaks": timeline["minute_power_peaks"], "powerSteps": POWER_STEPS,
-            "freezes": timeline["freezes"], "green": green_max, "orange": orange_max, "cap": LOAD_CAP,
-            "delayOrange": delay_orange, "delayRed": delay_red, "notice": NOTICE_S}
+            "battery": timeline["minute_battery"], "asleep": timeline["asleep"], "freezes": timeline["freezes"],
+            "cores": cores, "loadSteps": LOAD_STEPS, "loadRoom": LOAD_ROOM, "green": load_limits[0], "orange": load_limits[1],
+            "delayOrange": delay_limits[0], "delayRed": delay_limits[1], "notice": NOTICE_S}
     return _PAGE.replace("__DATA__", json.dumps(data, separators=(",", ":")))
 
 
@@ -389,18 +269,18 @@ const pad = n => String(n).padStart(2, "0");
 const at = minute => new Date((D.firstMinute + minute * 60) * 1000);
 const clock = d => pad(d.getHours()) + ":" + pad(d.getMinutes());
 const day = d => DAYS[d.getDay()] + " " + d.getDate() + " " + MONTHS[d.getMonth()];
-const fraction = load => load <= D.green ? load / D.green / 3
-  : load <= D.orange ? (1 + (load - D.green) / (D.orange - D.green)) / 3
-  : (2 + Math.min(1, (load - D.orange) / (D.cap - D.orange))) / 3;
 const colour = load => load <= D.green ? GREEN : load <= D.orange ? ORANGE : RED;
 
 function geometry() {
   const width = canvas.clientWidth, plotW = width - L - R, winStart = winEnd - span;
   const per = Math.max(1, Math.ceil(span / plotW));       // minutes per bar, so a bar is at least 1 px
   const base = D.firstMinute / 60;                         // bars are aligned to the clock
-  return { width, plotW, winStart, per, base,
+  // the load scale fits the highest load in the window; its square root keeps quiet hours visible beside a peak
+  const highest = Math.max(peak(D.minutes, winStart, winEnd) || 0, D.cores * D.loadRoom);
+  const loadTop = D.loadSteps.find(step => step >= highest) || D.loadSteps[D.loadSteps.length - 1];
+  return { width, plotW, winStart, per, base, loadTop,
            x: minute => L + (minute - winStart) / span * plotW,
-           y: load => H - BOTTOM - fraction(load) * (H - BOTTOM - TOP) };
+           y: load => H - BOTTOM - Math.sqrt(Math.min(load, loadTop) / loadTop) * (H - BOTTOM - TOP) };
 }
 
 function powerMean(from, to) {                             // average watts over every reading in the minutes
@@ -417,12 +297,15 @@ function bucketAt(g, minute) {                             // [first minute, las
   return [Math.max(first, g.winStart, 0), Math.min(first + g.per, winEnd)];
 }
 
-function peak(values, from, to) {
-  let best = null;
-  for (let i = Math.max(0, Math.floor(from)); i < Math.min(total, to); i++)
-    if (values[i] !== null && (best === null || values[i] > best)) best = values[i];
-  return best;
+function pick(better) {                                    // the best of the known values in the minutes, or null
+  return (values, from, to) => {
+    let best = null;
+    for (let i = Math.max(0, Math.floor(from)); i < Math.min(total, to); i++)
+      if (values[i] !== null && (best === null || better(values[i], best))) best = values[i];
+    return best;
+  };
 }
+const peak = pick((a, b) => a > b), lowest = pick((a, b) => a < b);
 
 function draw() {
   const dpr = window.devicePixelRatio || 1, g = geometry();
@@ -431,8 +314,16 @@ function draw() {
   const muted = css("--muted"), grid = css("--grid"), ink = css("--ink"), power = css("--power");
   ctx.font = "10px -apple-system, sans-serif"; ctx.textBaseline = "middle";
 
+  // the stretches with no reading: the Mac slept or was off
+  ctx.fillStyle = ink; ctx.globalAlpha = .06;
+  for (const [from, to] of D.asleep) {
+    const x0 = Math.max(L, g.x((from - D.firstMinute) / 60)), x1 = Math.min(L + g.plotW, g.x((to - D.firstMinute) / 60));
+    if (x1 > x0) { ctx.fillRect(x0, TOP, x1 - x0, H - BOTTOM - TOP); ctx.fillRect(x0, PTOP, x1 - x0, PBOTTOM - PTOP); }
+  }
+  ctx.globalAlpha = 1;
+
   ctx.strokeStyle = grid; ctx.fillStyle = muted; ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.textAlign = "right";
-  for (const load of [D.green, D.orange, D.cap]) {
+  for (const load of [D.cores, g.loadTop]) {
     const y = Math.round(g.y(load)) + .5;
     ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + g.plotW, y); ctx.stroke();
     ctx.fillText(load, L - 5, y);
@@ -440,10 +331,11 @@ function draw() {
   ctx.setLineDash([]);
 
   // time axis under each chart: a step that fits the span, day names at midnight
+  const zone = at(winEnd).getTimezoneOffset();             // steps count from local midnight, not UTC's
   const step = span > 4320 ? 1440 : span > 1440 ? 360 : span > 360 ? 180 : span > 60 ? 60 : 10;
   ctx.textAlign = "center";
   for (const [top, base] of [[2, H - BOTTOM], [PTOP - 4, PBOTTOM]])
-    for (let m = Math.ceil((g.base + g.winStart) / step) * step - g.base; m <= winEnd; m += step) {
+    for (let m = Math.ceil((g.base + g.winStart - zone) / step) * step + zone - g.base; m <= winEnd; m += step) {
       const d = at(m), x = Math.round(g.x(m)) + .5, midnight = d.getHours() === 0 && d.getMinutes() === 0;
       ctx.strokeStyle = grid; ctx.beginPath(); ctx.moveTo(x, midnight ? top : base); ctx.lineTo(x, base + 4); ctx.stroke();
       if (x > L + 14 && x < L + g.plotW - 14) ctx.fillText(midnight ? DAYS[d.getDay()] + " " + d.getDate() : clock(d), x, base + 13);
@@ -499,10 +391,13 @@ function draw() {
     const d = at(from), single = to - from <= 1;
     const frozen = D.freezes.filter(([t]) => { const m = (t - D.firstMinute) / 60; return m >= from && m < to; });
     let html = "<b>" + day(d) + ", " + clock(d) + (single ? "" : " to " + clock(at(to))) + "</b><br>";
-    html += value === null ? "No reading" : "Load " + value + (single ? "" : ' <span class="m">highest in these ' + (to - from) + " min</span>");
+    const asleep = D.asleep.some(([a, b]) => a <= D.firstMinute + from * 60 && b >= D.firstMinute + to * 60);
+    html += value === null ? (asleep ? "Asleep or off" : "No reading") : "Load " + value + (single ? "" : ' <span class="m">highest in these ' + (to - from) + " min</span>");
     if (delay !== null && delay >= D.delayOrange) html += "<br>Delay " + (single ? "" : "up to ") + delay + " s";
     const average = powerMean(from, to), top = peak(D.powerPeaks, from, to);
     if (average !== null) html += "<br>Power " + watts(average) + ' <span class="m">average, highest ' + watts(top) + "</span>";
+    const level = lowest(D.battery, from, to);
+    if (level !== null) html += "<br>Battery " + level + "%";
     if (frozen.length) html += "<br>T3 froze " + frozen.slice(0, 3).map(([t, s]) => Math.round(s) + " s at " + clock(new Date(t * 1000))).join(", ") + (frozen.length > 3 ? " and " + (frozen.length - 3) + " more" : "");
     tip.innerHTML = html; tip.style.display = "block";
     const tw = tip.offsetWidth; tip.style.left = Math.max(2, Math.min(g.width - tw - 2, x + 12 + tw > g.width ? x - tw - 12 : x + 12)) + "px";

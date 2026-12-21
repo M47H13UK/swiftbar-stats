@@ -1,9 +1,11 @@
 """Load history and T3 freeze matching for the SwiftBar pressure plugin.
 
 record(now, load, ...)  appends one sample per plugin run to a daily CSV.
-summary(now)            the last 48 hours as a timeline (highest load and the whole Mac's watts per 20
-                        minutes, each T3 freeze), the last 7 days per minute for the larger chart ("page"),
-                        and for the last 7 days how often T3 froze under each slow-down condition.
+summary(now)            the last 48 hours as a timeline (highest load, the whole Mac's watts and the
+                        battery per 20 minutes, the stretches it slept, each T3 freeze), the last 7 days per
+                        minute for the larger chart ("page"), and for the last 7 days how often T3 froze
+                        under each slow-down condition.
+up_to_now(timeline, …)  that timeline with the readings since it was made.
 
 T3 logs every time its server is blocked for 2 s or more to event-loop-stalls.ndjson. That log
 rotates, so new entries are copied into this module's own file before they can be lost. T3 also logs a
@@ -32,7 +34,8 @@ STALL_LOG = os.path.expanduser("~/.t3/userdata/logs/event-loop-stalls.ndjson")
 #          is how late the sample itself was (see _delay).
 #   power  watts the whole Mac drew, averaged over the sample (from the charger or the battery, not
 #          counting what charges the battery). Rows written before 2026-12-07 have none.
-COLUMNS = ("t", "load", "gap", "mem", "level", "swap", "heat", "delay", "power")
+#   battery  the battery's level in percent. Rows written before 2026-12-22 have none.
+COLUMNS = ("t", "load", "gap", "mem", "level", "swap", "heat", "delay", "power", "battery")
 
 REPORT_DAYS = 7
 KEEP_DAYS = 8
@@ -43,7 +46,8 @@ SAMPLE_GAP_S = 15      # with no recorded gap, a longer wait between samples mea
 DEFAULT_WEIGHT_S = 5   # time credited to a sample whose gap is unknown and not measurable
 TIMELINE_S = 48 * 3600
 TIMELINE_BUCKET_S = 1200
-SUMMARY_VERSION = 10   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
+ASLEEP_S = 300         # with no reading for this long, the Mac slept or was off
+SUMMARY_VERSION = 11   # raise it whenever the summary gains or loses a key, or a saved one breaks the page
 
 OLD_SAMPLE_S = 5       # before the delay column, a sample was due this long after the previous one
 DELAY_HIGH_S = 5
@@ -63,10 +67,10 @@ CONDITIONS = (
 NO_CONDITION = "Calm (none of these)"
 
 
-def record(now, load, gap=None, mem=None, level=None, swap=None, heat=None, delay=None, power=None):
+def record(now, load, gap=None, mem=None, level=None, swap=None, heat=None, delay=None, power=None, battery=None):
     os.makedirs(DATA_DIR, exist_ok=True)
     fields = ("%d" % now, "%.2f" % load, _field(gap, "%.1f"), _field(mem, "%d"), _field(level, "%d"),
-              _field(swap, "%.2f"), _field(heat, "%d"), _field(delay, "%.2f"), _field(power, "%.1f"))
+              _field(swap, "%.2f"), _field(heat, "%d"), _field(delay, "%.2f"), _field(power, "%.1f"), _field(battery, "%d"))
     with open(_day_file(now), "a") as f:
         f.write(",".join(fields) + "\n")
 
@@ -226,28 +230,64 @@ def _awake_stalls(samples, stalls):
     return out
 
 
+def _asleep(times):
+    """[start, end] of each stretch between two of the `times` in which nothing was recorded."""
+    return [[before, after] for before, after in zip(times, times[1:]) if after - before > ASLEEP_S]
+
+
+def up_to_now(timeline, samples):
+    """The summary's 48-hour `timeline` carried on to the newest of the monitor's `samples`, so that the chart
+    ends at the reading the other cards show: the summary itself is up to REFRESH_S old."""
+    newer = [sample for sample in samples if sample["t"] > timeline["end"]]
+    if not newer:
+        return timeline
+    start, end = newer[-1]["t"] - TIMELINE_S, newer[-1]["t"]
+    first = start - start % TIMELINE_BUCKET_S
+    past = int((first - timeline["first_bucket"]) // TIMELINE_BUCKET_S)
+    count = int((end - first) // TIMELINE_BUCKET_S) + 1
+    out = dict(timeline, start=start, end=end, first_bucket=first,
+               freezes=[freeze for freeze in timeline["freezes"] if freeze[0] >= start],
+               asleep=[stretch for stretch in timeline["asleep"] + _asleep([timeline["end"]] + [sample["t"] for sample in newer]) if stretch[1] > start])
+    for name, empty in (("peaks", None), ("power", None), ("power_peaks", None), ("power_counts", 0), ("battery", None)):
+        out[name] = (timeline[name][past:] + [empty] * count)[:count]
+    for sample in newer:
+        i = int((sample["t"] - first) // TIMELINE_BUCKET_S)
+        for name, value, pick in (("peaks", sample["load"], max), ("power_peaks", sample.get("mw"), max), ("battery", sample.get("bp"), min)):
+            if value is not None:
+                out[name][i] = value if out[name][i] is None else pick(out[name][i], value)
+        if sample.get("mw") is not None:
+            out["power"][i], out["power_counts"][i] = _with(out["power"][i], out["power_counts"][i], sample["mw"])
+            out["power_mean"], out["power_count"] = _with(out["power_mean"], out["power_count"], sample["mw"])
+    return out
+
+
+def _with(mean, count, value):
+    """The (mean, count) of `count` values once `value` joins them."""
+    return ((mean or 0) * count + value) / (count + 1), count + 1
+
+
 def _timeline(samples, stalls, now, span=TIMELINE_S):
     """The last `span` seconds per clock-aligned bucket and per clock minute (None where nothing was
-    recorded): the highest load, the worst delay, and the whole Mac's average and highest watts; and
-    every T3 freeze as [time, seconds]."""
+    recorded): the highest load, the worst delay (per minute only), the whole Mac's average and highest watts,
+    and the battery's lowest level; the stretches with no reading as [start, end]; and every T3 freeze as
+    [time, seconds]."""
     start = now - span
     first = start - start % TIMELINE_BUCKET_S
     first_minute = start - start % 60
     buckets, minutes = (int((now - first) // TIMELINE_BUCKET_S) + 1), (int((now - first_minute) // 60) + 1)
-    peaks, delays, power_peaks = [None] * buckets, [None] * buckets, [None] * buckets
-    minute_peaks, minute_delays, minute_power_peaks = [None] * minutes, [None] * minutes, [None] * minutes
+    peaks, power_peaks, levels = [None] * buckets, [None] * buckets, [None] * buckets
+    minute_peaks, minute_delays, minute_power_peaks, minute_levels = [None] * minutes, [None] * minutes, [None] * minutes, [None] * minutes
     power_sums, minute_power_sums = [[0.0, 0] for _ in range(buckets)], [[0.0, 0] for _ in range(minutes)]
     for sample in samples:
         if not start <= sample["t"] <= now:
             continue
         bucket, minute = int((sample["t"] - first) // TIMELINE_BUCKET_S), int((sample["t"] - first_minute) // 60)
-        for value, coarse, fine in ((sample["load"], peaks, minute_peaks), (_delay(sample), delays, minute_delays),
-                                    (sample["power"], power_peaks, minute_power_peaks)):
-            if value is None:
-                continue
-            for values, i in ((coarse, bucket), (fine, minute)):
-                if values[i] is None or value > values[i]:
-                    values[i] = value
+        for value, values, i, pick in ((sample["load"], peaks, bucket, max), (sample["load"], minute_peaks, minute, max),
+                                       (_delay(sample), minute_delays, minute, max),
+                                       (sample["power"], power_peaks, bucket, max), (sample["power"], minute_power_peaks, minute, max),
+                                       (sample["battery"], levels, bucket, min), (sample["battery"], minute_levels, minute, min)):
+            if value is not None:
+                values[i] = value if values[i] is None else pick(values[i], value)
         if sample["power"] is not None:
             for sums in (power_sums[bucket], minute_power_sums[minute]):
                 sums[0] += sample["power"]
@@ -256,12 +296,14 @@ def _timeline(samples, stalls, now, span=TIMELINE_S):
     tidy = lambda values: [None if v is None else round(v, 1 if v < 10 else None) for v in values]  # noqa: E731
     mean = lambda sums: [round(total / count, 1) if count else None for total, count in sums]  # noqa: E731
     return {"start": start, "end": now, "first_bucket": first, "bucket_s": TIMELINE_BUCKET_S,
-            "peaks": peaks, "delays": tidy(delays), "power": mean(power_sums), "power_peaks": tidy(power_peaks),
+            "peaks": peaks, "power": mean(power_sums), "power_peaks": tidy(power_peaks), "battery": levels,
+            "power_counts": [count for _, count in power_sums],
             "first_minute": first_minute, "minutes": tidy(minute_peaks), "minute_delays": tidy(minute_delays),
             "minute_power": mean(minute_power_sums), "minute_power_peaks": tidy(minute_power_peaks),
-            "minute_power_counts": [count for _, count in minute_power_sums],
+            "minute_power_counts": [count for _, count in minute_power_sums], "minute_battery": minute_levels,
             "power_mean": round(sum(sample["power"] for sample in powered) / len(powered), 1) if powered else None,
-            "power_since": powered[0]["t"] if powered else None,
+            "power_count": len(powered),
+            "asleep": [stretch for stretch in _asleep([sample["t"] for sample in samples]) if stretch[1] > start],
             "freezes": [[t, delay_ms / 1000] for t, delay_ms in stalls if start <= t <= now]}
 
 
@@ -304,8 +346,8 @@ def _summarise(now):
     _intervals(samples)
     stalls = _awake_stalls(samples, _read_csv([STALLS_FILE], since))
     page = _timeline(samples, stalls, now, REPORT_DAYS * 86400)
-    page = {key: page[key] for key in ("end", "first_minute", "minutes", "minute_delays", "minute_power",
-                                       "minute_power_counts", "minute_power_peaks", "freezes")}
+    page = {key: page[key] for key in ("end", "first_minute", "minutes", "minute_delays", "minute_power", "minute_power_counts",
+                                       "minute_power_peaks", "minute_battery", "asleep", "freezes")}
     return {"version": SUMMARY_VERSION, "computed_at": now, "timeline": _timeline(samples, stalls, now),
             "page": page, "conditions": _conditions(samples, stalls)}
 

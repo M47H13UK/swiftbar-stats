@@ -3,8 +3,9 @@
 Core use   = each logical CPU's busy share since the last reading (host_processor_info).
 Core types = macOS's performance levels (hw.perflevelN), fastest first: "Super" and "Performance"
              on an M5 Pro, "Performance" and "Efficiency" on an M3 Air.
-CPU watts  = Apple's own figure from `powermetrics`, which needs root: /etc/sudoers.d/swiftbar-powermetrics
-             lets exactly POWERMETRICS run without a password. Without that rule, no CPU watts.
+CPU watts and speed = Apple's own figures from `powermetrics`, which needs root:
+             /etc/sudoers.d/swiftbar-powermetrics lets exactly POWERMETRICS run without a password. Without
+             that rule, neither is shown.
 GPU watts  = IOReport's GPU energy counter, read in-process with no admin rights. macOS reports the GPU's
              use as one figure, never per core.
 
@@ -19,10 +20,9 @@ import subprocess
 import threading
 from xml.parsers.expat import ExpatError
 
-BUSY_PERCENT = 50            # a core counts as busy when it worked at least this share of the time
 UINT32 = 2 ** 32             # the tick counters are 32-bit and wrap
 POWERMETRICS = ["/usr/bin/sudo", "-n", "/usr/bin/powermetrics", "--samplers", "cpu_power", "-i", "5000", "-f", "plist"]
-CPU_WATTS_FRESH_S = 15       # a powermetrics reading older than this is not shown
+CPU_POWER_FRESH_S = 15       # a powermetrics reading older than this is not shown
 
 _LIBSYSTEM = None
 _HOST = None
@@ -110,23 +110,24 @@ def core_busy(previous, current):
     return busy
 
 
-def busy_count(percents):
-    return sum(1 for value in percents if value >= BUSY_PERCENT)
+# ---------- watts and speed ----------
 
-
-# ---------- watts ----------
-
-def cpu_watts_of(sample):
-    """CPU watts from one powermetrics plist sample (bytes), or None if it carries none."""
+def cpu_power_of(sample):
+    """(CPU watts, clusters) from one powermetrics plist sample (bytes), or None if it carries no watts. A
+    cluster is a group of cores that share one speed: {"mhz", "max" (its highest step), "idle" (the share of
+    the time it did nothing)}."""
     try:
-        milliwatts = plistlib.loads(sample).get("processor", {}).get("cpu_power")
-    except (plistlib.InvalidFileException, ExpatError, ValueError, AttributeError):   # a sample cut short
+        processor = plistlib.loads(sample)["processor"]
+        clusters = [{"mhz": cluster["freq_hz"] / 1e6, "max": max(state["freq"] for state in cluster["dvfm_states"]),
+                     "idle": cluster.get("idle_ratio", 0) + cluster.get("down_ratio", 0)}
+                    for cluster in processor.get("clusters", []) if cluster.get("freq_hz") and cluster.get("dvfm_states")]
+        return processor["cpu_power"] / 1000, clusters
+    except (plistlib.InvalidFileException, ExpatError, ValueError, KeyError, TypeError, AttributeError):   # a sample cut short
         return None
-    return None if milliwatts is None else milliwatts / 1000
 
 
 class CpuPower:
-    """Apple's CPU watts, one reading every 5 s from a powermetrics process this object keeps running.
+    """Apple's CPU watts and speed, one reading every 5 s from a powermetrics process this object keeps running.
 
     The process runs as root through sudo and stops with the monitor: stop() ends it, and if the monitor
     dies first, its next write fails on the closed pipe and it exits.
@@ -134,7 +135,7 @@ class CpuPower:
 
     def __init__(self, command=POWERMETRICS, clock=None):
         self.command, self.clock = command, clock
-        self.reading = None                               # (watts, clock time)
+        self.reading = None                               # (watts, clusters, clock time)
         self.process = None
 
     def start(self):
@@ -153,16 +154,16 @@ class CpuPower:
             pending += chunk
             *samples, pending = pending.split(b"\x00")    # powermetrics ends each plist with a NUL
             for sample in samples:
-                watts = cpu_watts_of(sample)
-                if watts is not None:
-                    self.reading = (watts, self.clock())
+                reading = cpu_power_of(sample)
+                if reading is not None:
+                    self.reading = reading + (self.clock(),)
 
     def latest(self):
-        """The newest CPU watts if no older than CPU_WATTS_FRESH_S, else None."""
-        if self.reading is None:
-            return None
-        watts, at = self.reading
-        return watts if self.clock() - at <= CPU_WATTS_FRESH_S else None
+        """The newest (watts, clusters), or (None, []) when it is older than CPU_POWER_FRESH_S."""
+        reading = self.reading
+        if reading is None or self.clock() - reading[2] > CPU_POWER_FRESH_S:
+            return None, []
+        return reading[:2]
 
     def stop(self):
         if self.process and self.process.poll() is None:
