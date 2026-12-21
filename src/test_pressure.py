@@ -293,6 +293,14 @@ results += [check("plugged in: the first reading shows at once", first_header.en
             check("plugged in: watts are averaged over the readings since the last sample", (plugged.samples[-1]["w"], plugged.header[0][0].endswith(" · 48W")), (48.0, True)),
             check("plugged in: the dropdown has the battery card", ("Battery 78% · charging" in plugged.body, "Charger gives 48 W of its 65 W: 33 W run the Mac, 15 W charge the battery" in plugged.body), (True, True))]
 
+just_plugged = p.Monitor(write=[].append, power=FakePower([53.0], dict(charging, percent=56, rating=None, battery_w=0.0)))
+just_plugged.power.system_w = 5.0
+just_plugged.tick(time.time(), up)
+results += [check("just plugged in: the battery's own watts are from before, up to a minute old; the charger's less the Mac's stand in",
+                  shown(dropdown.battery_lines(just_plugged.reading())), ["Battery 56% · charging", "Charger gives 53 W: 5.0 W run the Mac, 48 W charge the battery"]),
+            check("the battery's watts are kept while the two other readings only disagree by their noise, or one is missing", [figures.battery_flow(*args) for args in ((5.7, 50.0, 57.0), (5.7, 60.0, 45.0), (0.0, 53.0, None), (None, 53.0, 5.0), (30.0, 0.0, 6.0))],
+                  [5.7, 5.7, 0.0, 48.0, -6.0])]
+
 # ---- cores: layout, use, watts and speed
 M5_PRO = [("Super", 6, 6), ("Performance", 12, 6)]
 groups = cores.layout(M5_PRO, 18)
@@ -539,7 +547,7 @@ results += [check("before the first cards: plain rows, the drawings left out", (
 # ---- one reading, one set of figures: the tab's pill, the cards and the page
 class Moving(FakePower):
     """Watts that change with every reading, the charger's and the whole Mac's never the same."""
-    def __init__(self): self.at, self.system_w, self.state = 40.0, 70.0, dict(charging, battery_w=0.0, rating=None)
+    def __init__(self): self.at, self.system_w, self.state = 40.0, 60.0, dict(charging, battery_w=0.0, rating=None)
     def watts_in(self): self.at += 7.0; return self.at
 one_reading = p.Monitor(write=[].append, power=Moving(), peer_config={
     "name": "MacBook Pro", "address": "100.64.0.1", "port": 1, "token": "t", "peers": [{"name": "MacBook Air", "address": "100.64.0.2"}]})
@@ -559,7 +567,7 @@ results += [check("a newer reading moves the menu bar, not the tab alone: the ta
                   (True, True, True, True)),
             check("the charger's watts, and the Mac's over the 48 hours: one figure, and the highest never under it",
                   ("Charger gives %s: all of it runs the Mac" % written in shown(dropdown.battery_lines(still_reading)), dropdown.days_captions(still_reading)["power"].startswith("Power · now %s · average " % written),
-                   dropdown.days_captions(still_reading)["power"].split("highest ")[1] in (written, "70 W")), (True, True, True)),   # 70 W: the SMC's own reading, as recorded
+                   dropdown.days_captions(still_reading)["power"].split("highest ")[1] in (written, "60 W")), (True, True, True)),   # 60 W: the SMC's own reading, as recorded
             check("the Mac's watts add up with the charger's and the battery's as written; the SMC's own only on battery or without the battery's flow",
                   [figures.mac_watts_shown(*args) for args in ((60.4, {"battery_w": 10.6}, 55.0), (70.0, {"battery_w": -20.0}, 80.0), (44.0, {"battery_w": 0.3}, 52.1), (0.0, {"battery_w": -9.0}, 9.4), (44.0, None, 52.1))],
                   [49, 90, 44.0, 9.4, 52.1]),

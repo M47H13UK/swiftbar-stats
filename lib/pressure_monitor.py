@@ -69,7 +69,7 @@ import web  # noqa: E402
 import work  # noqa: E402
 from dropdown import CHART_PAGE, GRAPH_WINDOW_S, MUTED, TEXT  # noqa: E402
 from figures import (BATTERY_ORANGE, CHARGER_MIN_W, DELAY_ORANGE_S, DELAY_RED_S, DISK_SHOW_GB, ORANGE, battery_color,  # noqa: E402
-                     battery_drains, delay_color, disk_color, fmt_delay, fmt_gb, fmt_load, load_limits, mac_watts, swap_rate)
+                     battery_drains, battery_flow, delay_color, disk_color, fmt_delay, fmt_gb, fmt_load, load_limits, mac_watts, swap_rate)
 
 TICK_S = 1               # the main loop's timer; how late it fires is one of the two delay measurements
 SAMPLE_S = 5             # readings, history rows and dropdown refreshes
@@ -667,6 +667,8 @@ class Monitor:
         self.watt_readings, self.system_readings = [], []
         cpu_w, self.clusters = self.cpu_power.latest() if self.cpu_power else (None, [])
         self.battery = self.power.battery() if self.power else None
+        if self.battery:
+            self.battery["battery_w"] = battery_flow(self.battery["battery_w"], watts, system_w)
         mac_w = mac_watts(system_w, watts, self.battery)
         self.fans = self.power.fans() if self.power else None
         self.temp = self.power.chip_temp() if self.power else None

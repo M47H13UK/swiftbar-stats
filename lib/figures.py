@@ -10,6 +10,7 @@ DELAY_RED_S = 5          # T3 shows its own "froze" notice from 5 s
 LOAD_GREEN_MAX = 150 / 18
 LOAD_ORANGE_MAX = 400 / 18
 CHARGER_MIN_W = 0.5      # below this the charger is unplugged or gives nothing: no watts in the menu bar
+FLOW_NOISE_W = 20        # the charger's watts less the Mac's strayed up to 13 W from what the battery really took
 PASS_THROUGH_W = 1.0     # less than this into or out of the battery while plugged in: the Mac runs on the charger alone
 BATTERY_ORANGE, BATTERY_RED = 20, 10   # percent: from here down the menu bar shows the battery, where macOS warns too
 # Free disk space, in decimal GB as Finder reports it. The menu bar shows it only under DISK_SHOW_GB:
@@ -76,6 +77,15 @@ def mac_watts(system_w, charger_w, battery):
     if battery.get("plugged"):
         return None if charger_w is None else max(0.0, charger_w - flow)
     return max(0.0, -flow)
+
+
+def battery_flow(battery_w, charger_w, system_w):
+    """Watts into the battery. Its own figure is steady but up to a minute old, so for a moment after the
+    charger goes in or out it still tells the state before: then the charger's watts less the Mac's stand in."""
+    if charger_w is None or system_w is None:
+        return battery_w
+    live = charger_w - system_w
+    return live if battery_w is None or abs(live - battery_w) > FLOW_NOISE_W else battery_w
 
 
 def swap_rate(samples, window_s):
