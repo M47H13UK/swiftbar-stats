@@ -378,7 +378,7 @@ def chart_link():
 
 
 def lines_for_peer(lines):
-    """The dropdown's lines as another Mac shows them: without the clicks that would act on that Mac
+    """The dropdown's lines, drawn as cards or not, as another Mac shows them: without the clicks that would act on that Mac
     (Activity Monitor, the data folder)."""
     return [line.replace(" " + ACTIVITY_MONITOR, "") for line in lines if not line.startswith("--Open data folder |")]
 

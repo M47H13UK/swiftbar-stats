@@ -107,7 +107,7 @@ FRESH_WAIT_S = 0.8       # a page that opens, or another Mac that asks, waits th
 
 # The dropdown as last drawn: the reading it shows, this Mac's pill, the cards' SwiftBar lines, and the tabs' line
 # (None without other Macs).
-Drawn = collections.namedtuple("Drawn", "still pill body tabs")
+Drawn = collections.namedtuple("Drawn", "still pill body tabs dark", defaults=(True,))
 
 
 # ---------- collectors ----------
@@ -581,7 +581,7 @@ class Monitor:
         # other Macs (lib/peers.py), without data/peers.json none of it
         config = peer_config or peers.load_config()
         self.peer_config = config
-        self.peer_drawn = None                             # (still, dark, pill, body, summary time) drawn for another Mac
+        self.peer_drawn = None                             # Drawn, without tabs, for another Mac that asked
         self.server = peers.Server(config, self.own_pill, self.drawn_for_peer, CHART_PAGE) if config else None
         self.tabs_key = None                               # what drawn.tabs shows
 
@@ -718,33 +718,45 @@ class Monitor:
         still = self.still
         lines = still.card_lines(dark)
         if lines is not None:
-            self.drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", self.draw_tabs(still.own_pill()))
+            self.drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", self.draw_tabs(still.own_pill()), dark)
 
     def draw_peer_cards(self, dark):
         """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the drawing thread."""
         still = self.still
-        lines = still.card_lines(dark, for_peer=True)
+        lines = still.card_lines(dark)
         if lines is not None:
-            self.peer_drawn = (still, dark, still.own_pill(), "\n".join(lines) + "\n", still.report.get("computed_at") if still.report else None)
+            self.peer_drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", None, dark)
 
-    def card_lines(self, dark, for_peer=False):
+    def card_lines(self, dark):
         """This reading's dropdown as SwiftBar lines with a card per section, or None without the glyph atlas."""
         if pill.load_atlas() is None:
             return None
         reading = self.reading()
-        lines = dropdown.lines(reading)
-        return cards.assemble(dropdown.lines_for_peer(lines) if for_peer else lines, dropdown.drawers(reading), dark)
+        return cards.assemble(dropdown.lines(reading), dropdown.drawers(reading), dark)
 
-    def drawn_for_peer(self, dark):
+    def drawn_for_peer(self, dark, quick=False):
         """What the server sends another Mac: (pill, body, summary time) of the latest reading, or of the
-        one drawn last when the drawing takes too long; None when there is none, or none from the last
-        peers.OLD_S: nobody asked for a while, so the other Mac asks again in a second."""
+        one drawn last when the drawing takes too long. `quick`, for a page that opens there: of the one
+        drawn last, for this Mac's own dropdown at most CARDS_CLOSED_S ago, while the latest is drawn. None
+        when nothing is drawn from the last peers.OLD_S: the other Mac asks again in a second."""
         wanted = self.still
-        self.wait_for(lambda: self.peer_drawn and not older(self.peer_drawn[0], wanted) and self.peer_drawn[1] == dark)
-        drawn = self.peer_drawn
-        if drawn is None or wanted.samples[-1]["up"] - drawn[0].samples[-1]["up"] > peers.OLD_S:
+        if quick:
+            self.wake.set()
+        if not (quick and self.last_drawn(dark)):
+            self.wait_for(lambda: self.last_drawn(dark) and not older(self.last_drawn(dark).still, wanted))
+        drawn = self.last_drawn(dark)
+        if drawn is None:
             return None
-        return drawn[2:]
+        report = drawn.still.report
+        return drawn.pill, "\n".join(dropdown.lines_for_peer(drawn.body.split("\n"))), report.get("computed_at") if report else None
+
+    def last_drawn(self, dark):
+        """The newest cards drawn in that appearance, for here or for another Mac; None without any from the
+        last peers.OLD_S."""
+        up = lambda drawn: drawn.still.samples[-1]["up"]
+        recent = [drawn for drawn in (self.drawn, self.peer_drawn) if drawn and drawn.still and drawn.dark == dark
+                  and self.still.samples[-1]["up"] - up(drawn) <= peers.OLD_S]
+        return max(recent, key=up, default=None)
 
     def wait_for_cards(self):
         """Wait a moment for the latest readings, for a page that opens after a while closed: this Mac's
@@ -997,7 +1009,7 @@ class Monitor:
                         self.drawn = self.drawn._replace(tabs=line)
                 if self.server and self.still and self.server.asks != peer_asks_drawn:
                     peer_asks_drawn, dark = self.server.asks, self.server.dark
-                    if self.peer_drawn is None or self.peer_drawn[0] is not self.still or self.peer_drawn[1] != dark:
+                    if self.peer_drawn is None or self.peer_drawn.still is not self.still or self.peer_drawn.dark != dark:
                         self.draw_peer_cards(dark)
                 if now_up - height_at >= SAMPLE_S:
                     height_at = now_up

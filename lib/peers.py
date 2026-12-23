@@ -2,7 +2,8 @@
 
 Each Mac's monitor answers on its own Tailscale address (100.x.y.z), never on the Wi-Fi:
   GET /pill              its menu bar pill, as (text, colour) segments
-  GET /dropdown?dark=1   its pill, and its dropdown as last drawn for a viewer, in the asker's appearance
+  GET /dropdown?dark=1   its pill, and its dropdown of the latest reading, in the asker's appearance;
+                         with &quick=1 as drawn already, up to 15 s ago, to open at once
   GET /chart             its larger 48-hour chart page
 A request is answered only when it comes from a Mac in the settings and carries the shared token.
 Each ask for the dropdown makes the answering Mac draw its latest reading, so it draws only as often as
@@ -12,7 +13,7 @@ The menu bar number stays this Mac's. The dropdown starts with tabs, one per Mac
 pill (tabs.py); a click on them touches the next Mac's selection file, and the Mac whose file was
 touched last is shown. While the dropdown is closed, this Mac asks each other Mac for its pill only,
 every CLOSED_POLL_S: a pill is 0.1 KB, a dropdown 60 to 90 KB. When the dropdown opens it asks the shown
-Mac for its dropdown at once, then every open_poll_s; while the web page is open (web.py) it asks every
+Mac for its dropdown at once, as drawn already, a second later for the latest, then every open_poll_s; while the web page is open (web.py) it asks every
 Mac for its dropdown, so its tabs switch at once. A dropdown read more than OLD_S ago is never shown as
 if it were current: the page says it is waiting, or since when that Mac has not answered.
 
@@ -113,8 +114,8 @@ def pill_parts(value):
 
 class Server:
     """Answers the other Macs on this Mac's Tailscale address. `pill()` returns this Mac's menu bar pill as
-    [(text, colour)]; `dropdown(dark)` returns (the pill, the dropdown, its summary time) of one reading, or
-    None before the first drawing. `asks` counts the asks for the dropdown: the monitor draws it when it
+    [(text, colour)]; `dropdown(dark, quick)` returns (the pill, the dropdown, its summary time) of one
+    reading, or None when nothing recent is drawn; `quick`: as drawn already. `asks` counts the asks for the dropdown: the monitor draws it when it
     changes, in `dark`, the appearance last asked for. `chart_path` is its chart page."""
 
     def __init__(self, config, pill, dropdown, chart_path, allow_any_address=False):
@@ -163,9 +164,10 @@ class Server:
                 if url.path == "/pill":
                     return self.json({"name": server.config["name"], "pill": server.pill()})
                 if url.path == "/dropdown":
-                    server.dark = urllib.parse.parse_qs(url.query).get("dark", ["1"])[0] != "0"
+                    query = urllib.parse.parse_qs(url.query)
+                    server.dark = query.get("dark", ["1"])[0] != "0"
                     server.asks += 1
-                    drawn = server.dropdown(server.dark)
+                    drawn = server.dropdown(server.dark, "quick" in query)
                     if drawn is None:
                         return self.reply(503)
                     return self.json({"name": server.config["name"], "pill": drawn[0], "body": drawn[1], "chart_at": drawn[2]})
@@ -215,6 +217,7 @@ class Viewer:
         self.failing = {}                      # peer name -> wall time of its first failed ask since its last answer
         self.asked_at = float("-inf")
         self.was_open = False
+        self.opening = False                   # the last ask was the one at the opening, for what was drawn already
         self.wake = threading.Event()          # set to ask now, not at the next turn
         self.charts = {}                       # peer name -> (summary time, wall time) of its chart page fetched last
 
@@ -253,19 +256,19 @@ class Viewer:
                  or (peer == shown and chosen)           # the native menu closes at a click on its tabs
                  or peer["name"] not in self.bodies]     # once after a start: the pop-over's height fits every Mac
         waiting = any(self.due(peer["name"]) for peer in whole)
-        interval = FIRST_POLL_S if waiting else self.open_poll_s if is_open else CLOSED_POLL_S
+        interval = FIRST_POLL_S if waiting or self.opening else self.open_poll_s if is_open else CLOSED_POLL_S
         if now - self.asked_at < interval and not opened:
             return
-        self.asked_at = now
+        self.asked_at, self.opening = now, opened
         for peer in sorted(self.config["peers"], key=lambda peer: peer != shown):   # the shown Mac first
-            self.ask(peer, peer in whole, now)
+            self.ask(peer, peer in whole, now, quick=opened)
 
-    def ask(self, peer, whole, now):
-        """Ask one Mac for its pill, and with `whole` for its dropdown too."""
+    def ask(self, peer, whole, now, quick=False):
+        """Ask one Mac for its pill, and with `whole` for its dropdown too, `quick` as drawn already."""
         name = peer["name"]
         try:
             if whole:
-                answer = json.loads(self.fetch(peer, "/dropdown?dark=%d" % (1 if self.dark() else 0)))
+                answer = json.loads(self.fetch(peer, "/dropdown?dark=%d%s" % (1 if self.dark() else 0, "&quick=1" if quick else "")))
                 body = for_viewer(answer["body"], chart_file(name))
             else:
                 answer, body = json.loads(self.fetch(peer, "/pill")), None

@@ -744,7 +744,7 @@ with open(chart_page, "w") as f: f.write("<p>chart</p>")
 drawn = [None]
 own = [("40 · 60W", "#30d158")]
 local = dict(good, address="127.0.0.1", port=0, peers=[{"name": "MacBook Air", "address": "127.0.0.1"}])
-server = peers.Server(local, lambda: own, lambda dark: drawn[0], chart_page, allow_any_address=True)
+server = peers.Server(local, lambda: own, lambda dark, quick: drawn[0], chart_page, allow_any_address=True)
 server.bind()
 threading.Thread(target=server.httpd.serve_forever, daemon=True).start()
 port = server.httpd.server_address[1]
@@ -766,7 +766,7 @@ results += [check("a wrong token gets nothing, and asks for no drawing", (ask("/
             check("the asker's appearance is kept for the next drawing", server.dark, False),
             check("the chart page", ask("/chart"), (200, b"<p>chart</p>")),
             check("anything else: not found", ask("/other")[0], 404)]
-stranger = peers.Server(dict(local, peers=[{"name": "Other", "address": "100.64.0.9"}]), lambda: own, lambda dark: drawn[0], chart_page, allow_any_address=True)
+stranger = peers.Server(dict(local, peers=[{"name": "Other", "address": "100.64.0.9"}]), lambda: own, lambda dark, quick: drawn[0], chart_page, allow_any_address=True)
 results.append(check("the right token from an address not in the settings gets nothing", stranger.authorised("127.0.0.1", "Bearer t0ken"), False))
 server.httpd.shutdown()
 results.append(check("a peer's pill is kept only as (text, colour) segments", [peers.pill_parts(v) for v in (
@@ -837,9 +837,14 @@ closed_calls = list(calls)
 del calls[:]
 opened[0] = True
 clock[0] += 1; viewer.step()
+calls_at_opening = list(calls)
+del calls[:]
+clock[0] += 1; viewer.step()
+clock[0] += 4; viewer.step()
 results += [check("dropdown open: asked again after 5 s, the same chart page not fetched again", asked_open, [("MacBook Air", "/dropdown?dark=0")]),
             check("dropdown closed: only the pill, every 30 s, the shown Mac's too", (asked_closed_early, closed_calls), ([], [("MacBook Air", "/pill")])),
-            check("asked at once when the dropdown opens", calls, [("MacBook Air", "/dropdown?dark=0")])]
+            check("asked at once when the dropdown opens for what is drawn, a second later for the latest, then 5 s later",
+                  (calls_at_opening, [path for _, path in calls]), ([("MacBook Air", "/dropdown?dark=0&quick=1")], ["/dropdown?dark=0"]))]
 opened[0] = False
 fail[0] = True
 clock[0] += 31; viewer.step()
@@ -1078,14 +1083,24 @@ results += [check("an old dropdown of a Mac that answers is not shown: the page 
                   (shown_images(opened_page), opened_page["views"]["0"]["waiting"], opened_after < 1), (["NEW"], False, True)),
             check("a slow Air holds the page back a second at most, then its cards come in",
                   (slow_page["views"]["0"]["waiting"], shown_images(slow_page), slow_after < p.PEER_WAIT_S + 0.5, filled_in), (True, [], True, True))]
-at_reading = lambda awake: types.SimpleNamespace(samples=[{"up": awake}])
-late.wait_for = lambda *_: None
-late.still = at_reading(1000.0)
+at_reading = lambda awake: types.SimpleNamespace(samples=[{"up": awake}], report={"computed_at": 7.0})
+waits = []
+late.wait_for = lambda *_: waits.append(1)
+late.still, late.drawn = at_reading(1000.0), None
 sent_for = []
 for drawn_up in (1000.0, 1000.0 - peers.OLD_S, 999.0 - peers.OLD_S):
-    late.peer_drawn = (at_reading(drawn_up), True, [("1", figures.GREEN)], "CARDS\n", 7.0)
+    late.peer_drawn = p.Drawn(at_reading(drawn_up), [("1", figures.GREEN)], "CARDS\n", None, True)
     sent_for.append(late.drawn_for_peer(True) is not None)
-results += [check("another Mac gets the cards drawn last when a drawing is slow, but none from long before", sent_for, [True, True, False])]
+del waits[:]
+own_card = "| image=OWN width=500 height=70 %s tooltip=\"Jobs\"\n--Open data folder | href=file:///x/\n" % dropdown.ACTIVITY_MONITOR
+late.drawn = p.Drawn(at_reading(990.0), [("2", figures.GREEN)], own_card, None, True)
+quick_answer = late.drawn_for_peer(True, quick=True)
+quick_waits = len(waits)
+late.drawn_for_peer(False, quick=True)
+results += [check("another Mac gets the cards drawn last when a drawing is slow, but none from long before", sent_for, [True, True, False]),
+            check("a page that opens there gets this Mac's own cards at once, without its clicks", (quick_answer, quick_waits),
+                  (([("2", figures.GREEN)], "| image=OWN width=500 height=70 tooltip=\"Jobs\"\n", 7.0), 0)),
+            check("drawn in the other appearance only: it waits for a drawing", len(waits), 1)]
 
 # ---- the plugin script: one copy at a time, SwiftBar started again after a crash (temp folders only)
 import signal, subprocess
