@@ -3,7 +3,7 @@
 Nothing here touches the real history or the running monitor: the history module is pointed at a
 temporary folder and the monitor under test writes into a list.
 """
-import base64, json, os, plistlib, struct, sys, tempfile, threading, time
+import base64, json, os, plistlib, struct, sys, tempfile, threading, time, types
 LIB = os.path.expanduser("~/Library/Application Support/SwiftBar/lib")
 sys.path.insert(0, LIB)
 import cards
@@ -797,9 +797,15 @@ def fake_fetch(peer, path):
 one = dict(good, port=1)
 viewer = peers.Viewer(one, lambda: opened[0], lambda: False, 5, clock=lambda: clock[0], fetch=fake_fetch)
 for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
+opened[0] = False
+viewer.step()
+started_with = [path for _, path in calls]
+del calls[:]
+opened[0] = True
 viewer.step()
 asked_while_own = (list(calls), dict(viewer.pills))
 del calls[:]
+viewer.bodies.clear(); viewer.read_at.clear(); viewer.charts.clear()
 touch_at("0", 5000)
 fail[0] = "503"
 viewer.step()
@@ -810,6 +816,7 @@ viewer.step()
 air_chart = peers.chart_file("MacBook Air")
 results += [check("while this Mac's own dropdown is shown, only the Air's pill is asked, for its tab", asked_while_own,
                   ([("MacBook Air", "/pill")], {"MacBook Air": [("2.3", "#30d158")]})),
+            check("the first dropdown of a start is asked with the menu closed too", started_with, ["/dropdown?dark=0", "/chart"]),
             check("the Air still drawing its first dropdown is no failure", first_answer_wait, (None, None)),
             check("showing the Air: asked again a second later, in the appearance here, then its chart page", calls,
                   [("MacBook Air", "/dropdown?dark=0")] * 2 + [("MacBook Air", "/chart")]),
@@ -826,12 +833,12 @@ clock[0] += 6; viewer.step()
 clock[0] += 20; viewer.step()
 asked_closed_early = list(calls)
 clock[0] += 6; viewer.step()
-closed_calls = len(calls)
+closed_calls = list(calls)
 del calls[:]
 opened[0] = True
 clock[0] += 1; viewer.step()
 results += [check("dropdown open: asked again after 5 s, the same chart page not fetched again", asked_open, [("MacBook Air", "/dropdown?dark=0")]),
-            check("dropdown closed: asked every 30 s", (asked_closed_early, closed_calls), ([], 1)),
+            check("dropdown closed: only the pill, every 30 s, the shown Mac's too", (asked_closed_early, closed_calls), ([], [("MacBook Air", "/pill")])),
             check("asked at once when the dropdown opens", calls, [("MacBook Air", "/dropdown?dark=0")])]
 opened[0] = False
 fail[0] = True
@@ -857,6 +864,8 @@ tabber.drawn = tabber.body_drawn = p.Drawn(None, tab_pill, "OWN\n", first_line)
 unchanged = tabber.draw_tabs(tab_pill) is first_line
 tabber.viewer.shown = one["peers"][0]
 tabber.viewer.failing = {"MacBook Air": time.mktime((2026, 12, 9, 22, 5, 0, 0, 0, -1))}
+tabber.viewer.read_at = {"MacBook Air": time.mktime((2026, 12, 9, 9, 30, 0, 0, 0, -1))}
+at_noon = time.mktime((2026, 12, 9, 12, 0, 0, 0, 0, -1))
 silent_strip = tabber.draw_tabs(tab_pill)
 silent_tabs = (tabber.tabs_key[0][0], tabber.tabs_key[1], silent_strip.split("param1=")[1].split()[0])
 results += [check("tabs: the Air, then this Mac, chosen; each with its pill; a click shows the next, the Air",
@@ -877,7 +886,9 @@ own_view = tabber.shown_dropdown().split("\n")
 results += [check("the dropdown: the tabs, then this Mac's", (own_view[0] == first_line, own_view[1:]), (True, ["OWN", ""])),
             check("then the Air's while it is shown", air_view[1:], ["AIR", ""]),
             check("the Air not answering: since when, above its last dropdown", (silent_view[1].split(" | ")[0], silent_view[2]),
-                  ("MacBook Air has not answered since 22:05 · its last readings below", "AIR")),
+                  ("MacBook Air has not answered since Wed 22:05 · readings from Wed 09:30 below", "AIR")),
+            check("silent today: the hour alone; no dropdown yet: no readings from",
+                  p.silent_text("MacBook Air", at_noon, None, at_noon + 60), "MacBook Air has not answered since 12:00"),
             check("before the Air's first answer", waiting_view, "Waiting for MacBook Air…"),
             check("without settings: no tabs", p.Monitor(write=[].append, power=False).viewer, None)]
 results.append(check("the tabs draw as wide as the cards and HEIGHT tall, in both appearances, with three Macs too",
@@ -917,7 +928,7 @@ with open(web_chart, "w") as f: f.write("<p>own chart</p>")
 web_clock = [100.0]
 page_state = {"dark": True, "shown": "this", "tabs": [{"key": "0", "name": "MacBook Air", "pill": [["2.3", "#30d158"]], "silent": False},
                                                       {"key": "this", "name": "MacBook Pro", "pill": [["40 · 60W", "#30d158"]], "silent": False}],
-              "bodies": {"this": own_body, "0": "| image=EEE width=500 height=70\n"}, "silent": {"this": None, "0": None}}
+              "bodies": {"this": own_body, "0": "| image=EEE width=500 height=70\n"}, "silent": {"this": None, "0": None}, "due": set()}
 page_server = web.Server(lambda: page_state, lambda key: web_chart if key == "this" else None, key_file=web_dir + "/web.json", clock=lambda: web_clock[0])
 bound = page_server.bind()
 threading.Thread(target=page_server.serve, daemon=True).start()
@@ -987,9 +998,11 @@ def cache_fetch(peer, path):
     if path == "/pill": return json.dumps({"pill": [["2.3", "#30d158"]]}).encode()
     return json.dumps({"pill": [["2.3", "#30d158"]], "body": "AIR %d\n" % len(cache_calls), "chart_at": 1.0}).encode()
 cache_clock = [5000.0]
-cacher = peers.Viewer(air_only, lambda: False, lambda: True, 5, clock=lambda: cache_clock[0], fetch=cache_fetch, wants_all=lambda: cache_open[0])
+cacher = peers.Viewer(air_only, lambda: cache_open[0], lambda: True, 5, clock=lambda: cache_clock[0], fetch=cache_fetch, wants_all=lambda: cache_open[0])
 for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
 cacher.step()
+del cache_calls[:]
+cache_clock[0] += 31; cacher.step()
 pill_only = list(cache_calls)
 cache_open[0] = True
 cache_clock[0] += 31; cacher.step()
@@ -1014,10 +1027,65 @@ seen_state = state_mac.web_state()
 results += [check("web state: the tabs in their order, a silent Mac in grey with since when, each Mac's dropdown",
                   ([(t["key"], t["name"], t["pill"], t["silent"]) for t in seen_state["tabs"]], seen_state["bodies"], seen_state["silent"]),
                   ([("0", "MacBook Air", [("2.3", tabs.SILENT_FILL)], True), ("this", "MacBook Pro", [("40 · 60W", figures.GREEN)], False)],
-                   {"0": "AIR\n", "this": "OWN\n"}, {"0": "09:05", "this": None})),
+                   {"0": "AIR\n", "this": "OWN\n"}, {"0": "MacBook Air has not answered since Thu 09:05", "this": None})),
             check("web state: a Mac's chart page by its tab key", (state_mac.web_chart_path("this"), state_mac.web_chart_path("0"), state_mac.web_chart_path("5"), state_mac.web_chart_path("../x")),
                   (p.CHART_PAGE, peers.chart_file("MacBook Air"), None, None)),
             check("web state without other Macs: this Mac alone, no tabs", (lambda st: (st["tabs"], list(st["bodies"])))(linked.web_state()), ([], ["this"]))]
+
+# ---- a page that opens after hours closed shows the Air's latest dropdown, never the old one
+late = p.Monitor(write=[].append, power=False, peer_config=dict(good, port=1))
+late.drawn = p.Drawn(None, [("1", figures.GREEN)], "OWN\n", None)
+air_answers, late_calls = [0.2], []
+def late_fetch(peer, path):
+    late_calls.append(path)
+    if path == "/chart": return b"<p>c</p>"
+    if path == "/pill": return json.dumps({"pill": [["2.3", "#30d158"]]}).encode()
+    time.sleep(air_answers[0])
+    return json.dumps({"pill": [["2.3", "#30d158"]], "body": "| image=NEW width=500 height=70\n", "chart_at": 1.0}).encode()
+late.viewer.fetch = late_fetch
+air_name = late.peer_config["peers"][0]["name"]
+def hours_closed():
+    late.viewer.bodies, late.viewer.read_at = {air_name: "| image=OLD width=500 height=70\n"}, {air_name: time.time() - 7200}
+    late.viewer.asked_at, late.viewer.was_open = time.time(), False
+hours_closed()
+late.viewer.shown = late.peer_config["peers"][0]
+due_page = late.web.snapshot({})
+late_height = web.popover_height(late.web_state(), 2000)
+late.viewer.failing = {air_name: time.time() - 60}
+asleep_page = late.web.snapshot({})
+late.viewer.failing = {}
+touch_at("0", time.time() + 5)
+threading.Thread(target=late.viewer.run, daemon=True).start()
+wait_for(lambda: not late.viewer.wake.is_set()); time.sleep(0.05)
+late.web.seen = late.web.clock()                                         # the click on the menu bar item
+began = time.monotonic(); late.wait_for_cards(); opened_after = time.monotonic() - began
+opened_page = late.web.snapshot({})
+late.web.seen = float("-inf"); time.sleep(0.05)
+wait_for(lambda: late.viewer.was_open is False)
+hours_closed(); air_answers[0] = 1.6
+late.web.seen = late.web.clock()
+began = time.monotonic(); late.wait_for_cards(); slow_after = time.monotonic() - began
+slow_page = late.web.snapshot({})
+filled_in = wait_for(lambda: late.web.snapshot({})["views"]["0"].get("blocks"))
+late.web.seen = float("-inf")
+shown_images = lambda page: [block["src"][-3:] for block in page["views"]["0"].get("blocks", [])]
+results += [check("an old dropdown of a Mac that answers is not shown: the page waits for it and asks soon again",
+                  (due_page["views"]["0"]["waiting"], shown_images(due_page), due_page["poll_ms"]), (True, [], web.DUE_POLL_MS)),
+            check("its height still counts for the pop-over", late_height, web.popover_height(dict(page_state, bodies={"0": "| image=OLD width=500 height=70\n"}), 2000)),
+            check("of a Mac that does not answer it is shown, with when it was read",
+                  (asleep_page["views"]["0"]["waiting"], shown_images(asleep_page), " · readings from " in asleep_page["views"]["0"]["silent"], asleep_page["poll_ms"]), (False, ["OLD"], True, web.POLL_MS)),
+            check("the page opens with the Air's new dropdown in it, asked for at the click",
+                  (shown_images(opened_page), opened_page["views"]["0"]["waiting"], opened_after < 1), (["NEW"], False, True)),
+            check("a slow Air holds the page back a second at most, then its cards come in",
+                  (slow_page["views"]["0"]["waiting"], shown_images(slow_page), slow_after < p.PEER_WAIT_S + 0.5, filled_in), (True, [], True, True))]
+at_reading = lambda awake: types.SimpleNamespace(samples=[{"up": awake}])
+late.wait_for = lambda *_: None
+late.still = at_reading(1000.0)
+sent_for = []
+for drawn_up in (1000.0, 1000.0 - peers.OLD_S, 999.0 - peers.OLD_S):
+    late.peer_drawn = (at_reading(drawn_up), True, [("1", figures.GREEN)], "CARDS\n", 7.0)
+    sent_for.append(late.drawn_for_peer(True) is not None)
+results += [check("another Mac gets the cards drawn last when a drawing is slow, but none from long before", sent_for, [True, True, False])]
 
 # ---- the plugin script: one copy at a time, SwiftBar started again after a crash (temp folders only)
 import signal, subprocess

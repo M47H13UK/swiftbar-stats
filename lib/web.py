@@ -39,6 +39,7 @@ HOST = "127.0.0.1"
 KEY_FILE = os.path.join(peers.SELECT_DIR, "web.json")
 PAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_page.html")
 OPEN_S = 8                  # the page counts as open this long after its last ask; it asks every POLL_MS
+DUE_POLL_MS = 300           # while a Mac's dropdown is on its way
 POLL_MS = 1000              # the menu bar's figures stand still for 5 s: the page is at most a second behind them
 WIDTH = 520                 # pt: the cards' 500 and a margin either side
 TITLE_BAR_H = 32            # pt: SwiftBar's own bar above the page in its pop-over
@@ -176,9 +177,10 @@ def popover_height(state, screen_h):
 
 class Server:
     """The page's server. `state()` returns {"dark", "shown", "tabs": [{"key", "name", "pill", "silent"}],
-    "bodies": {key: SwiftBar lines or None}, "silent": {key: "HH:MM" or None}}; the key "this" is this
-    Mac's. `chart_path(key)` is a Mac's chart page, or None. `before_open()` runs before the page is first
-    sent, to have the cards show the latest reading."""
+    "bodies": {key: SwiftBar lines or None}, "silent": {key: a sentence or None}, "due": the keys
+    of the Macs whose body is too old to show and asked for}; the key "this" is this Mac's.
+    `chart_path(key)` is a Mac's chart page, or None. `before_open()` runs before the page is first sent,
+    to have the cards show the latest reading."""
 
     def __init__(self, state, chart_path, key_file=KEY_FILE, clock=time.monotonic, before_open=lambda: None):
         self.state = state
@@ -246,12 +248,14 @@ class Server:
         state = self.state()
         views = {}
         for key, body in state["bodies"].items():
+            body = None if key in state["due"] else body
             version = hashlib.sha1((body or "").encode()).hexdigest()[:12]
             view = {"v": version, "silent": state["silent"].get(key), "waiting": body is None}
             if have.get(key) != version:
                 view["blocks"] = blocks(body, state["dark"], key == peers.THIS_MAC)
             views[key] = view
-        return {"dark": state["dark"], "shown": state["shown"], "tabs": state["tabs"], "views": views, "poll_ms": POLL_MS}
+        return {"dark": state["dark"], "shown": state["shown"], "tabs": state["tabs"], "views": views,
+                "poll_ms": DUE_POLL_MS if state["due"] else POLL_MS}
 
     def page(self):
         with open(PAGE_FILE) as f:

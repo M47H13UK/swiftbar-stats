@@ -172,7 +172,7 @@
     return block.t === "card" ? card(block) : block.t === "row" ? row(block, position) : text(block);
   }
   function note(view, tab) {
-    if (view && view.silent) return el("div", "note silent", tab.name + " has not answered since " + view.silent + " · its last readings below");
+    if (view && view.silent) return el("div", "note silent", view.silent);
     if (!view || view.waiting) return el("div", "note waiting", "Waiting for " + (tab ? tab.name : "this Mac") + "…");
     return null;
   }

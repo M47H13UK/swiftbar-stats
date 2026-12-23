@@ -10,10 +10,11 @@ it is asked, and the pill in the answer comes from the same reading as the dropd
 
 The menu bar number stays this Mac's. The dropdown starts with tabs, one per Mac, each with that Mac's
 pill (tabs.py); a click on them touches the next Mac's selection file, and the Mac whose file was
-touched last is shown. This Mac asks each other Mac for its pill, and the shown one for its dropdown
-too: every open_poll_s while the dropdown is open, at once when it opens, every CLOSED_POLL_S while
-it is closed. While the web page is open (web.py) it asks every Mac for its dropdown, so its tabs
-switch at once.
+touched last is shown. While the dropdown is closed, this Mac asks each other Mac for its pill only,
+every CLOSED_POLL_S: a pill is 0.1 KB, a dropdown 60 to 90 KB. When the dropdown opens it asks the shown
+Mac for its dropdown at once, then every open_poll_s; while the web page is open (web.py) it asks every
+Mac for its dropdown, so its tabs switch at once. A dropdown read more than OLD_S ago is never shown as
+if it were current: the page says it is waiting, or since when that Mac has not answered.
 
 Settings: data/peers.json, kept out of git, written by bin/remote-setup:
   {"name": "MacBook Pro", "address": "100.x.y.z", "port": 7655, "token": "...",
@@ -26,6 +27,7 @@ import ipaddress
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,7 +40,8 @@ DEFAULT_PORT = 7655
 TAILSCALE_RANGE = ipaddress.ip_network("100.64.0.0/10")
 BIND_RETRY_S = 30         # Tailscale can come up after the monitor: try the address again this often
 CLOSED_POLL_S = 30        # while this Mac's dropdown is closed, ask the other Macs this often
-FIRST_POLL_S = 1          # until the shown Mac's first dropdown arrives, ask this often
+FIRST_POLL_S = 1          # until a dropdown someone looks at arrives, ask this often
+OLD_S = 30                # a dropdown read longer ago than this is not current
 CHART_POLL_S = 60         # fetch the shown Mac's chart page at most this often
 TIMEOUT_S = 3
 HANDLER_TIMEOUT_S = 5
@@ -207,10 +210,12 @@ class Viewer:
         self.shown = None                      # the peer shown, or None for this Mac
         self.body = None                       # its dropdown, rewritten for this Mac
         self.bodies = {}                       # peer name -> its last dropdown, rewritten for this Mac
+        self.read_at = {}                      # peer name -> wall time of the ask that brought its last dropdown
         self.pills = {}                        # peer name -> its last pill
         self.failing = {}                      # peer name -> wall time of its first failed ask since its last answer
         self.asked_at = float("-inf")
         self.was_open = False
+        self.wake = threading.Event()          # set to ask now, not at the next turn
         self.charts = {}                       # peer name -> (summary time, wall time) of its chart page fetched last
 
     @property
@@ -218,30 +223,42 @@ class Viewer:
         """When the shown Mac stopped answering, or None."""
         return self.failing.get(self.shown["name"]) if self.shown else None
 
+    def due(self, name):
+        """A Mac that answers, whose dropdown here is missing or no longer current."""
+        return name not in self.failing and self.clock() - self.read_at.get(name, float("-inf")) > OLD_S
+
+    def ready(self):
+        """The shown Mac's dropdown is as recent as it gets while someone looks, or that Mac does not answer."""
+        name = self.shown["name"] if self.shown else None
+        return name is None or name in self.failing or self.clock() - self.read_at.get(name, float("-inf")) <= self.open_poll_s + 1
+
     def run(self):
         while True:
             try:
                 self.step()
             except Exception:  # noqa: BLE001 - a failed ask is retried on the next turn
                 pass
-            time.sleep(1)
+            self.wake.wait(1)
+            self.wake.clear()
 
     def step(self):
         shown = self.selected()
-        if shown != self.shown:                  # its last dropdown shows until the new one comes
+        chosen = shown != self.shown
+        if chosen:                               # its last dropdown shows until the new one comes
             self.shown, self.body, self.asked_at = shown, self.bodies.get(shown["name"]) if shown else None, float("-inf")
         now, is_open = self.clock(), self.dropdown_open()
         opened, self.was_open = is_open and not self.was_open, is_open
-        first = shown is not None and self.body is None and shown["name"] not in self.failing
-        interval = FIRST_POLL_S if first else self.open_poll_s if is_open else CLOSED_POLL_S
+        everything = self.wants_all()
+        whole = [peer for peer in self.config["peers"] if (is_open and (peer == shown or everything))
+                 or (peer == shown and chosen)           # the native menu closes at a click on its tabs
+                 or peer["name"] not in self.bodies]     # once after a start: the pop-over's height fits every Mac
+        waiting = any(self.due(peer["name"]) for peer in whole)
+        interval = FIRST_POLL_S if waiting else self.open_poll_s if is_open else CLOSED_POLL_S
         if now - self.asked_at < interval and not opened:
             return
         self.asked_at = now
-        everything = self.wants_all()
-        for peer in self.config["peers"]:
-            if first and peer != shown:
-                continue                         # the shown Mac's first dropdown goes before the others' pills
-            self.ask(peer, peer == shown or everything, now)
+        for peer in sorted(self.config["peers"], key=lambda peer: peer != shown):   # the shown Mac first
+            self.ask(peer, peer in whole, now)
 
     def ask(self, peer, whole, now):
         """Ask one Mac for its pill, and with `whole` for its dropdown too."""
@@ -256,7 +273,7 @@ class Viewer:
             if parts:
                 self.pills[name] = parts
             if body is not None:                 # right after its pill: they show the same reading
-                self.bodies[name] = body
+                self.bodies[name], self.read_at[name] = body, now
                 if peer == self.shown:
                     self.body = body
                 self.save_chart(peer, answer.get("chart_at"), now)

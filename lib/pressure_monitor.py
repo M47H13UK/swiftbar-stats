@@ -102,6 +102,7 @@ STREAM_SEPARATOR = b"~~~\n"        # SwiftBar shows what came before it (trailin
 MENU_WINDOW_LAYER = 101            # kCGPopUpMenuWindowLevel
 MENU_WINDOWS_FRESH_S = 3
 CARDS_CLOSED_S = 15      # the cards are redrawn for every reading while the dropdown is open, this often while it is closed
+PEER_WAIT_S = 1          # a page that opens on another Mac waits this long more for that Mac's dropdown
 FRESH_WAIT_S = 0.8       # a page that opens, or another Mac that asks, waits this long for the latest reading's cards
 
 # The dropdown as last drawn: the reading it shows, this Mac's pill, the cards' SwiftBar lines, and the tabs' line
@@ -500,10 +501,17 @@ def older(still, wanted):
     return wanted is not None and still.samples[-1]["up"] < wanted.samples[-1]["up"]
 
 
-def silent_line(name, since):
-    """The row under the tabs while the shown Mac does not answer: since when; its last dropdown follows."""
-    return "%s has not answered since %s · its last readings below | size=12 color=%s" % (
-        name, time.strftime("%H:%M", time.localtime(since)), ORANGE)
+def clock_time(when, now=None):
+    """A wall time as "22:05", or "Tue 22:05" when it was not today."""
+    at, today = time.localtime(when), time.localtime(now)
+    return time.strftime("%H:%M" if at[:3] == today[:3] else "%a %H:%M", at)
+
+
+def silent_text(name, since, read_at, now=None):
+    """What stands above a Mac's last dropdown while it does not answer: since when, and when that dropdown
+    was read, which can be long before, as a closed dropdown asks for the pill only."""
+    text = "%s has not answered since %s" % (name, clock_time(since, now))
+    return text if read_at is None else "%s · readings from %s below" % (text, clock_time(read_at, now))
 
 
 # ---------- the monitor ----------
@@ -729,20 +737,29 @@ class Monitor:
 
     def drawn_for_peer(self, dark):
         """What the server sends another Mac: (pill, body, summary time) of the latest reading, or of the
-        one drawn last when the drawing takes too long; None before the first drawing."""
+        one drawn last when the drawing takes too long; None when there is none, or none from the last
+        peers.OLD_S: nobody asked for a while, so the other Mac asks again in a second."""
         wanted = self.still
         self.wait_for(lambda: self.peer_drawn and not older(self.peer_drawn[0], wanted) and self.peer_drawn[1] == dark)
-        return self.peer_drawn[2:] if self.peer_drawn else None
+        drawn = self.peer_drawn
+        if drawn is None or wanted.samples[-1]["up"] - drawn[0].samples[-1]["up"] > peers.OLD_S:
+            return None
+        return drawn[2:]
 
     def wait_for_cards(self):
-        """Wait a moment until the latest reading is drawn, for a page that opens after a while closed."""
+        """Wait a moment for the latest readings, for a page that opens after a while closed: this Mac's
+        drawn, and the shown Mac's, asked for at the same time. The page then fills in what is still due."""
         wanted = self.still
+        if self.viewer:
+            self.viewer.wake.set()
         self.wait_for(lambda: self.drawn and not older(self.drawn.still, wanted))
+        if self.viewer:
+            self.wait_for(self.viewer.ready, PEER_WAIT_S)
 
-    def wait_for(self, done):
-        """Have the dropdown drawn now and wait until `done()`, FRESH_WAIT_S at most. Never on the main loop."""
+    def wait_for(self, done, wait_s=FRESH_WAIT_S):
+        """Have the dropdown drawn now and wait until `done()`, `wait_s` at most. Never on the main loop."""
         self.wake.set()
-        give_up = time.monotonic() + FRESH_WAIT_S
+        give_up = time.monotonic() + wait_s
         while not done() and time.monotonic() < give_up:
             time.sleep(0.02)
 
@@ -801,15 +818,17 @@ class Monitor:
         drawn = self.drawn                               # one read: its pill and its cards belong together
         own, pill_parts = (drawn.body, drawn.pill) if drawn else (self.body, self.own_pill())
         if self.viewer is None:
-            return {"dark": self.dark, "shown": peers.THIS_MAC, "tabs": [], "bodies": {peers.THIS_MAC: own}, "silent": {}}
+            return {"dark": self.dark, "shown": peers.THIS_MAC, "tabs": [], "bodies": {peers.THIS_MAC: own}, "silent": {}, "due": set()}
         viewer, peer_list = self.viewer, self.peer_config["peers"]
-        bodies, silent, tab_list = {}, {}, []
+        bodies, silent, due, tab_list = {}, {}, set(), []
         for key, name, parts in self.tab_pills(pill_parts):
             since = None if key == peers.THIS_MAC else viewer.failing.get(name)
             bodies[key] = own if key == peers.THIS_MAC else viewer.bodies.get(peer_list[int(key)]["name"])
-            silent[key] = time.strftime("%H:%M", time.localtime(since)) if since is not None else None
+            silent[key] = silent_text(name, since, viewer.read_at.get(name)) if since is not None else None
+            if key != peers.THIS_MAC and viewer.due(name):
+                due.add(key)
             tab_list.append({"key": key, "name": name, "pill": parts, "silent": since is not None})
-        return {"dark": self.dark, "shown": self.shown_key(), "tabs": tab_list, "bodies": bodies, "silent": silent}
+        return {"dark": self.dark, "shown": self.shown_key(), "tabs": tab_list, "bodies": bodies, "silent": silent, "due": due}
 
     def web_chart_path(self, key):
         """A Mac's chart page for the web page, by selection key; None for an unknown key."""
@@ -850,7 +869,7 @@ class Monitor:
         if shown is None:
             return top + self.body
         if failing_since is not None:
-            top += silent_line(shown["name"], failing_since) + "\n"
+            top += "%s | size=12 color=%s\n" % (silent_text(shown["name"], failing_since, viewer.read_at.get(shown["name"])), ORANGE)
         if body is None:
             return top + "Waiting for %s… | size=12 %s\n" % (shown["name"], MUTED)
         return top + body

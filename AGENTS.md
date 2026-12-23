@@ -45,6 +45,9 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
 - One reading, one set of figures: cards and tabs are drawn from `Monitor.still`, the copy the main loop puts
   aside at each reading, never from the live fields. A figure shown in two places is worked out once
   (`mac_watts_shown`), and a new one follows the same rule.
+- Closed, a Mac asks the others for pills only (`peers.Viewer.step`): a whole dropdown every 30 s cost up to
+  7 GB a month (2026-12-15). So the last dropdown held here can be hours old: show it only through
+  `Viewer.due` / `silent_text`, never as current.
 - Each card's first line carries a `tooltip=` (the ⓘ): update its text when the card's meaning changes.
 - The pop-over (`lib/web.py`, `lib/web_page.html`): a left click on the menu bar item opens the dropdown as a
   page served on 127.0.0.1 only, with a key from `~/Library/Caches/swiftbar-pressure/web.json` (mode 600) in
