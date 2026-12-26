@@ -1,12 +1,13 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><title>Stats</title>
 <!-- The dropdown as SwiftBar's pop-over shows it (lib/web.py serves it). The cards are the images the
-     native menu shows; the tabs, rows, ⓘ explanations and the chart view are drawn here. -->
+     native menu shows; the tabs, rows, ⓘ explanations, the chart view and the larger view of what uses the
+     CPU are drawn here. -->
 <style>
   :root { --bg: #ececee; --track: #e5e5ea; --raised: #ffffff; --hover: #f4f4f7; --text: #1d1d1f; --muted: #6e6e73;
-          --tip-bg: #ffffff; --tip-text: #1d1d1f; --row-hover: rgba(0, 0, 0, .06); --ring: rgba(0, 0, 0, .08); --shadow: rgba(0, 0, 0, .18); }
+          --tip-bg: #ffffff; --tip-text: #1d1d1f; --card: #fafafc; --edge: #c8c8ce; --bar: #dcdce2; --row-hover: rgba(0, 0, 0, .06); --ring: rgba(0, 0, 0, .08); --shadow: rgba(0, 0, 0, .18); }
   :root[data-dark="1"] { --bg: #232325; --track: #3a3a3c; --raised: #636366; --hover: #4a4a4d; --text: #f2f2f7; --muted: #98989d;
-          --tip-bg: #3a3a3c; --tip-text: #f2f2f7; --row-hover: rgba(255, 255, 255, .07); --ring: rgba(255, 255, 255, .12); --shadow: rgba(0, 0, 0, .45); }
+          --tip-bg: #3a3a3c; --tip-text: #f2f2f7; --card: #1e1e20; --edge: #4a4a4e; --bar: #3a3a3c; --row-hover: rgba(255, 255, 255, .07); --ring: rgba(255, 255, 255, .12); --shadow: rgba(0, 0, 0, .45); }
   html, body { margin: 0; background: var(--bg); color: var(--text); font: 13px -apple-system, system-ui, sans-serif;
                -webkit-user-select: none; user-select: none; cursor: default; }
   ::-webkit-scrollbar { width: 0; height: 0; }   /* a page taller than the screen still scrolls, without a bar taking width */
@@ -52,10 +53,22 @@
   #chart { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
   #chart.on { display: block; animation: show .18s ease-out; }
   #chart .bar { height: 36px; display: flex; align-items: center; padding: 0 10px; }
-  #chart button { font: 13px -apple-system, system-ui, sans-serif; color: var(--text); background: var(--track); border: 0; border-radius: 7px;
+  #chart button, .detail button { font: 13px -apple-system, system-ui, sans-serif; color: var(--text); background: var(--track); border: 0; border-radius: 7px;
                   padding: 5px 12px; cursor: pointer; transition: background .15s, transform .15s; }
-  #chart button:hover { background: var(--hover); transform: translateY(-1px); }
+  #chart button:hover, .detail button:hover { background: var(--hover); transform: translateY(-1px); }
   #chart iframe { border: 0; width: 640px; height: 476px; transform-origin: 0 0; display: block; }
+  .detail .bar { height: 36px; display: flex; align-items: center; justify-content: space-between; }
+  .panel { margin: 3px 0 6px; padding: 8px 12px 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card);
+           display: grid; grid-template-columns: minmax(0, 1fr) 96px max-content; column-gap: 10px; row-gap: 9px; align-items: center;
+           font-size: 12px; font-variant-numeric: tabular-nums; }
+  .panel .head { grid-column: 1 / -1; display: flex; align-items: baseline; justify-content: space-between; font-size: 13px; font-weight: 600; }
+  .panel .side, .panel .under, .panel .beside { font-size: 11px; font-weight: 400; color: var(--muted); }
+  .panel .name { overflow-wrap: anywhere; line-height: 1.3; }
+  .panel .under { margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .panel .beside { margin-left: 8px; }
+  .panel .share { height: 8px; background: var(--bar); }
+  .panel .share i { display: block; height: 100%; min-width: 1px; background: #0a84ff; }
+  .panel .share.outside i { background: #8e8e93; }
   #lost { display: none; text-align: center; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
   #lost.on { display: block; }
   @keyframes show { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
@@ -71,9 +84,10 @@
 (() => {
   const KEY = new URLSearchParams(location.search).get("k");
   const FIRST = /*STATE*/null;
-  const views = {};                 // Mac key -> {v, blocks, silent, waiting}
+  const views = {};                 // Mac key -> {v, blocks, detail, silent, waiting}
   const open = {};                  // Mac key -> Set of open row positions
   let state = FIRST, shown = FIRST.shown, failures = 0, tipTimer = null;
+  let larger = false, cardsAt = 0;  // the larger view of what uses the CPU is open; where the cards were scrolled to
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
   const post = (path) => fetch(path, { method: "POST", headers: { "X-Key": KEY } }).catch(() => {});
@@ -124,7 +138,7 @@
     setTimeout(poll, 600);
   }
   addEventListener("keydown", (event) => {
-    if (event.key === "Escape") return closeChart();
+    if (event.key === "Escape") return $("chart").classList.contains("on") ? closeChart() : closeLarger();
     if (!state.tabs.length || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     const keys = state.tabs.map((tab) => tab.key), at = keys.indexOf(shown);
     choose(keys[(at + (event.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]);
@@ -132,7 +146,7 @@
 
   // ----- one Mac's blocks
   function card(block) {
-    const node = el("div", "card" + (block.act || block.chart ? " act" : ""));
+    const node = el("div", "card" + (block.act || block.chart || block.more ? " act" : ""));
     const img = el("img"); img.src = block.src; img.style.height = block.h + "px"; img.alt = "";
     node.append(img);
     if (block.tip) node.append(withTip(el("span", "info"), block.tip));
@@ -148,6 +162,7 @@
   }
   function clickable(node, block) {
     if (block.chart) node.addEventListener("click", () => openChart());
+    else if (block.more) node.addEventListener("click", () => openLarger(node));
     else if (block.act) node.addEventListener("click", () => post("/act?id=" + block.act));
   }
   function row(block, position) {
@@ -182,6 +197,12 @@
     const view = views[shown], tab = state.tabs.find((t) => t.key === shown);
     const host = $("view"), blocks = (view && view.blocks) || [];
     const top = note(view, tab);
+    if (larger && view && view.detail) {
+      const drawn = JSON.stringify([shown, view.detail, top && top.textContent]);
+      if (host.dataset.shape !== drawn) host.replaceChildren(...(top ? [top] : []), largerView(view));
+      host.dataset.shape = drawn;
+      return;
+    }
     const same = !fresh && host.dataset.mac === shown && host.dataset.shape === shape(blocks) && host.dataset.note === (top ? top.textContent : "");
     if (same) {
       const nodes = host.querySelectorAll(":scope > .card, :scope > .row, :scope > .text");
@@ -202,7 +223,49 @@
     if (img.getAttribute("src") !== block.src) img.src = block.src;
     if (img.style.height !== block.h + "px") img.style.height = block.h + "px";
   }
-  const shape = (blocks) => blocks.map((b) => b.t + ":" + (b.text || "") + ":" + (b.tip || "").length + ":" + (b.act || "") + (b.kids ? "[" + shape(b.kids) + "]" : "")).join("|");
+  const shape = (blocks) => blocks.map((b) => b.t + ":" + (b.text || "") + ":" + (b.tip || "").length + ":" + (b.act || "") + (b.more ? "more" : "") + (b.kids ? "[" + shape(b.kids) + "]" : "")).join("|");
+
+  // ----- the larger view of what uses the CPU: every T3 Code thread, then the processes
+  function largerView(view) {
+    const node = el("div", "detail"), bar = el("div", "bar"), back = el("button", null, "‹ Back");
+    back.addEventListener("click", closeLarger);
+    bar.append(back);
+    const card = view.blocks.find((block) => block.more);
+    if (card && card.act) {                          // this Mac's own: another Mac's clicks never run here
+      const monitor = el("button", null, "Activity Monitor");
+      monitor.addEventListener("click", () => post("/act?id=" + card.act));
+      bar.append(monitor);
+    }
+    node.append(bar, ...view.detail.map(panel));
+    return node;
+  }
+  function panel(section) {
+    const node = el("div", "panel"), head = el("div", "head");
+    head.append(el("span", null, section.title), el("span", "side", section.side));
+    node.append(head);
+    for (const row of section.rows) {
+      const name = el("div", "name", row.name), share = el("div", "share" + (row.outside ? " outside" : "")), fill = el("i");
+      if (row.note) name.append(section.under ? el("div", "under", row.note) : el("span", "beside", row.note));
+      fill.style.width = Math.min(100, Math.max(0, row.share * 100)) + "%";
+      share.append(fill);
+      node.append(name, share, el("div", null, row.figures));
+    }
+    return node;
+  }
+  function openLarger(card) {
+    const from = card.getBoundingClientRect();
+    cardsAt = scrollY; larger = true; tipOff(); drawView(true); scrollTo(0, 0);
+    const node = $("view").querySelector(".detail");
+    if (!node) return;
+    const box = node.getBoundingClientRect();        // it grows out of the card
+    const inset = (top, bottom) => "inset(" + Math.max(0, top) + "px 0 " + Math.max(0, bottom) + "px round 8px)";
+    node.animate([{ clipPath: inset(from.top - box.top, box.bottom - from.bottom), opacity: .5 }, { clipPath: inset(0, 0), opacity: 1 }],
+                 { duration: 220, easing: "ease-out" });
+  }
+  function closeLarger() {
+    if (!larger) return;
+    larger = false; drawView(true); scrollTo(0, cardsAt);
+  }
 
   // ----- the larger chart, inside the pop-over
   function openChart() {

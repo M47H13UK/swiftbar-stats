@@ -30,8 +30,8 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
 - Never start SwiftBar with a bare `open` from an agent shell: use `bin/restart-swiftbar`, which drops
   T3's variables (T3 kills processes that carry them when the thread goes idle).
 - The dropdown must fit the screen of the 14-inch Pro and the 13-inch Air without scrolling: measure the
-  card heights before adding a section. Measured 2026-12-22: the Pro (1512 x 982 pt) has 949 pt below the
-  menu bar; the page is 728 pt tall with every card, and up to 60 pt more while the Mac runs late and T3 froze.
+  card heights before adding a section. Measured 2026-12-26: the Pro (1512 x 982 pt) has 949 pt below the
+  menu bar; the page is 746 pt tall with every card, and up to 60 pt more while the Mac runs late and T3 froze.
 - Other Macs (`lib/peers.py`, `bin/remote-setup`, README): their settings, Tailscale addresses and the
   token live only in `data/peers.json`; never write an address or the token into a tracked file. Tailscale
   here is the Homebrew command-line version run as a system service (`tailscale status` shows it), signed in
@@ -40,6 +40,10 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
   colours them, for the menu bar and the cards alike; `lib/dropdown.py` says what each card shows, from one
   plain reading (`Monitor.reading()`); `lib/panels.py` draws. A colour means something needs a look: a figure
   that is fine is written in the text colour.
+- `lib/threads.py` ties a process to its T3 Code thread by the `T3CODE_THREAD_ID` in its environment, and reads
+  titles from T3's database (`~/.t3/userdata/statev2.sqlite`), always read only. An environment also holds
+  tokens: keep nothing of it but the id. When T3 changes either one, the card falls back to the jobs without an
+  error: if threads are missing from it, look there first.
 - `lib/work.py` never opens a folder macOS guards without asking `may_read` first: a permission question on
   the screen of a menu bar item nobody touched is a bug.
 - One reading, one set of figures: cards and tabs are drawn from `Monitor.still`, the copy the main loop puts
@@ -51,7 +55,8 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
 - Each card's first line carries a `tooltip=` (the ⓘ): update its text when the card's meaning changes.
 - The pop-over (`lib/web.py`, `lib/web_page.html`): a left click on the menu bar item opens the dropdown as a
   page served on 127.0.0.1 only, with a key from `~/Library/Caches/swiftbar-pressure/web.json` (mode 600) in
-  the item's link; a right click opens the native menu. The page shows the same card images. It may run a
+  the item's link; a right click opens the native menu. The page shows the same card images; the larger view of
+  what uses the CPU is the page's own, from plain rows (`dropdown.detail`) sent beside the cards. It may run a
   click only from this Mac's own dropdown, found by its id; another Mac's lines never run anything here.
   `web_page.html` is read on every page load: a change to it needs no restart, a change to `web.py` does.
   SwiftBar 2.1.1 puts its own "SwiftBar: pressure" bar above the page, and a click on the menu bar item while

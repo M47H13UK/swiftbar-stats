@@ -1,13 +1,16 @@
 """What the dropdown says: its cards, from one reading (Monitor.reading).
 
-lines(reading)     the cards as SwiftBar lines, a section per card: how the Mac is doing and the job behind
-                   it, the CPU and GPU, the jobs using the CPU, the last 48 hours, the battery, RAM and disk.
+lines(reading)     the cards as SwiftBar lines, a section per card: how the Mac is doing and the T3 Code thread
+                   or the job behind it, the CPU and GPU, the threads using the CPU (the jobs, where no thread
+                   does), the last 48 hours, the battery, RAM and disk.
 drawers(reading)   the drawings in those cards (lib/panels.py), for cards.assemble.
+detail(reading)    the larger view of the threads and jobs, which the web page opens from their card.
 
 A colour means something needs a look: a figure that is fine is written in the text colour, and red is kept
 for what you feel or are about to.
 """
 
+import collections
 import math
 import os
 
@@ -18,6 +21,7 @@ import core_chart
 import panels
 import pill
 import pressure_history as history
+import work
 from figures import (BATTERY_ORANGE, BATTERY_RED, DELAY_ORANGE_S, DELAY_RED_S, DISK_SHOW_GB, GREEN, ORANGE,
                      PASS_THROUGH_W, RED, YELLOW, battery_color, battery_drains, disk_color, fmt_gb, fmt_hours, fmt_load,
                      fmt_memory, fmt_minutes, fmt_rate, fmt_seconds, fmt_watts, load_color, mac_watts_shown, minutes_left,
@@ -27,8 +31,9 @@ GRAPH_WINDOW_S = 600     # span of the 10-minute graphs
 GRAPH_CHARS = 30         # one character per 20 s
 SWAP_WINDOW_S = 60       # swap activity is averaged over the last minute
 SWAP_SHOW_MB_S = 0.05    # less than this counts as no swapping
-JOBS = 4                 # rows in the "Using the CPU" card
-BIG_JOB_CORES = 0.5      # the top card names a job that uses at least this much
+JOBS = 4                 # threads, or without any jobs, in the card of what uses the CPU
+JOBS_LISTED = 10         # jobs in its larger view
+BIG_JOB_CORES = 0.5      # the top card names a thread or a job that uses at least this much
 HELD_BACK_SHARE = 0.75   # busy fast cores under this share of their top speed: heat or the power limit holds them back
 CONDITION_MIN_HOURS = 0.25
 CHART_PAGE = os.path.join(history.DATA_DIR, "chart.html")   # the timeline with a pointer readout
@@ -49,7 +54,7 @@ first: late, low battery, short of
 memory, hot, busy, or fine.
 
 • Late: a click waits 1 s or more
-• Under it: the job using the most CPU"""
+• Under it: what uses the most CPU"""
 CPU_TIP = """CPU load: tasks that want a core, over
 the last minute; past %d, the rest wait.
 
@@ -57,12 +62,19 @@ the last minute; past %d, the rest wait.
 • Speed: the fast cores · orange: busy
   but held back, by heat or power
 • Graph: 10 minutes, full height 100%%"""
+THREADS_TIP = """The T3 Code threads using the most CPU,
+with the helpers each one started.
+
+• Bar: its share of all the cores
+• GB, MB: the memory it holds
+• Everything else: apps and macOS
+• Click for all threads and processes"""
 JOBS_TIP = """The jobs using the most CPU right now,
 with the branch each one works in.
 
 • Bar: its share of all the cores
 • GB, MB: the memory it holds
-• Click to open Activity Monitor"""
+• Click for more of them"""
 DAYS_TIP = """Last 48 hours. Click for a larger chart
 you can scroll back %d days.
 
@@ -135,7 +147,7 @@ def battery_heading(battery, samples):
 
 def lines(reading):
     """The dropdown as SwiftBar lines, with "---" between the cards."""
-    sections = [status_lines(reading), cpu_lines(reading), jobs_lines(reading), days_lines(reading), battery_lines(reading), ram_lines(reading)]
+    sections = [status_lines(reading), cpu_lines(reading), using_lines(reading), days_lines(reading), battery_lines(reading), ram_lines(reading)]
     out = []
     for section in sections:
         if section:
@@ -144,13 +156,13 @@ def lines(reading):
 
 
 def status_lines(reading):
-    samples, jobs = reading["samples"], reading["jobs"]
+    samples = reading["samples"]
     headline, colour = status(reading)
     out = ["%s | color=%s size=13%s" % (headline, colour, tip(STATUS_TIP))]
-    if jobs and jobs[0].percent / 100 >= BIG_JOB_CORES:
-        name = " · ".join(part for part in (jobs[0].name, jobs[0].place) if part)
-        out.append("Busiest job: %s · %.1f cores | size=12 %s" % (clean(name), jobs[0].percent / 100, TEXT))
-    elif jobs is not None:
+    what, name, percent = busiest(reading)
+    if percent / 100 >= BIG_JOB_CORES:
+        out.append("Busiest %s: %s · %.1f cores | size=12 %s" % (what, clean(name), percent / 100, TEXT))
+    elif reading["jobs"] is not None:
         out.append("Nothing big is running | size=12 %s" % TEXT)
     if reading["delay"] >= DELAY_ORANGE_S:
         top = max(DELAY_RED_S, max(s["delay"] for s in samples))
@@ -168,9 +180,69 @@ def cpu_lines(reading):
     return [heading] + columns + [drawing_line("@use", panels.use_size())]
 
 
-def jobs_lines(reading):
-    jobs = (reading["jobs"] or [])[:JOBS]
-    return jobs and ["Using the CPU | size=13 %s%s %s" % (TEXT, tip(JOBS_TIP), ACTIVITY_MONITOR), drawing_line("@jobs", panels.jobs_size(jobs))]
+def busiest(reading):
+    """("thread" or "job", its name, CPU percent) of what uses the CPU most: a thread as a whole, or a job outside
+    the threads. A percent of 0 when nothing is known."""
+    threads = busy_threads(reading)
+    jobs = reading["threads"].others if threads else reading["jobs"] or []
+    found = [("thread", thread.title, thread.percent) for thread in threads[:1]]
+    found += [("job", " · ".join(part for part in (job.name, job.place) if part), job.percent) for job in jobs[:1]]
+    return max(found, key=lambda one: one[2], default=("job", "", 0))
+
+
+def busy_threads(reading):
+    """The threads that use the CPU, busiest first; [] where the card shows the jobs instead."""
+    usage = reading["threads"]
+    return [thread for thread in usage.threads if thread.percent >= work.BUSY_PCT] if usage else []
+
+
+# A row of the card of what uses the CPU, and of its larger view: a name, a few quieter words, the share of every
+# core from 0 to 1, the figures in words, and whether it is what no thread uses (a grey bar).
+Row = collections.namedtuple("Row", "name note share figures outside", defaults=(False,))
+
+
+def thread_row(thread, cores, note=""):
+    used = "%.1f cores" % (thread.percent / 100) if thread.percent >= work.BUSY_PCT else "idle"
+    return Row(thread.title, note, thread.percent / 100 / cores, "%s · %s" % (used, fmt_memory(thread.rss)))
+
+
+def outside_row(usage, cores):
+    """Every process no thread started, in one row."""
+    return Row("Everything else", ", ".join(job.name for job in usage.others), usage.others_percent / 100 / cores,
+               "%.1f cores" % (usage.others_percent / 100), True)
+
+
+def job_row(job, cores):
+    return Row(job.name, job.place or "", job.percent / 100 / cores, "%.1f cores · %s" % (job.percent / 100, fmt_memory(job.rss)))
+
+
+def using_rows(reading):
+    """The card's rows: the busiest threads and everything else, or the busiest jobs while no thread is busy."""
+    threads, cores = busy_threads(reading)[:JOBS], reading["cores"]
+    if threads:
+        return [thread_row(thread, cores) for thread in threads] + [outside_row(reading["threads"], cores)]
+    return [job_row(job, cores) for job in (reading["jobs"] or [])[:JOBS]]
+
+
+def using_lines(reading):
+    """What uses the CPU. A click opens the larger view in the web page (more=true), Activity Monitor in the native menu."""
+    rows = using_rows(reading)
+    heading, explained = ("Threads using the CPU", THREADS_TIP) if busy_threads(reading) else ("Using the CPU", JOBS_TIP)
+    return rows and ["%s | size=13 %s more=true%s %s" % (heading, TEXT, tip(explained), ACTIVITY_MONITOR),
+                     drawing_line("@using", panels.using_size(rows))]
+
+
+def detail(reading):
+    """The larger view as [{"title", "side", "under", "rows"}]: every thread with a running process, what it runs
+    and its project `under` its title, then the jobs. None while neither is known."""
+    usage, jobs, cores, out = reading["threads"], reading["jobs"], reading["cores"], []
+    if usage:
+        busy = len(busy_threads(reading))
+        rows = [thread_row(thread, cores, " · ".join(part for part in (", ".join(thread.runs), thread.project) if part)) for thread in usage.threads]
+        out.append({"title": "T3 Code threads", "side": "%d busy · %d idle" % (busy, len(rows) - busy), "under": True, "rows": rows + [outside_row(usage, cores)]})
+    if jobs:
+        out.append({"title": "Processes", "side": "by tool and branch", "under": False, "rows": [job_row(job, cores) for job in jobs]})
+    return [dict(section, rows=[row._asdict() for row in section["rows"]]) for section in out] or None
 
 
 def days_lines(reading):
@@ -276,9 +348,8 @@ def drawers(reading):
     points, legend = use_points(reading["samples"]), use_legend(reading)
     out["@use"] = ((repr(points), repr(legend)), lambda view, dark: panels.draw_use(view, points, GRAPH_WINDOW_S, legend, fonts, dark))
 
-    jobs = [(cards._known(job.name, fonts["text"]), cards._known(job.place or "", fonts["note"]), job.percent / 100 / cores,
-             "%.1f cores · %s" % (job.percent / 100, fmt_memory(job.rss))) for job in (reading["jobs"] or [])[:JOBS]]
-    out["@jobs"] = ((repr(jobs),), lambda view, dark: panels.draw_jobs(view, jobs, fonts, dark))
+    rows = [row._replace(name=cards._known(row.name, fonts["text"]), note=cards._known(row.note, fonts["note"])) for row in using_rows(reading)]
+    out["@using"] = ((repr(rows),), lambda view, dark: panels.draw_using(view, rows, fonts, dark))
 
     timeline = reading["timeline"]
     if timeline:

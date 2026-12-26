@@ -1,4 +1,4 @@
-"""The dropdown's drawings: the CPU panel, the 10-minute use graph, the jobs using the CPU, the battery bar
+"""The dropdown's drawings: the CPU panel, the 10-minute use graph, what uses the CPU, the battery bar
 and the 48-hour chart. Each has a size in pt and a function that draws it into a View of a card
 (lib/cards.py), in the fonts of the glyph atlas (`fonts`, lib/pill.py). What they show and the colours that
 say how it stands come from lib/dropdown.py."""
@@ -20,8 +20,9 @@ FACTS_X, FACT_LABEL_W, FACT_H = 262, 82, 17   # pt: where the facts beside the c
 FACTS = 3                            # lines of facts the panel has room for
 USE_H, USE_LEGEND_H = 34, 14         # pt: the use graph and the legend under it
 HOLE_S = 30                          # readings further apart than this are not joined by a line
-JOB_H, JOB_BAR_W, JOB_BAR_H, JOB_GAP = 18, 96, 8, 10   # pt: a job's row, its bar, the room either side of the bar
-PLACE_MIN_W = 50                     # pt: a job's branch is left out where less room than this remains
+ROW_H, ROW_BAR_W, ROW_BAR_H, ROW_GAP = 18, 96, 8, 10   # pt: a row of what uses the CPU, its bar, the room either side of the bar
+NOTE_MIN_W = 50                      # pt: a row's note is left out where less room than this remains
+OUTSIDE_COLOR = (142, 142, 147)      # the bar of what no thread uses
 BATTERY_H = 8                        # pt
 CAPTION_H, LOAD_H, POWER_H, LEVEL_H = 22, 44, 32, 20   # pt of the 48-hour chart's parts: a plot's title, then each plot
 MARKS_H = 9                          # pt over the load plot for T3's freezes, only when there are any
@@ -93,28 +94,28 @@ def dashes(view, x0, x1, y, alpha):
 
 # ---------- what uses the CPU ----------
 
-def jobs_size(jobs):
-    return FULL_W, JOB_H * len(jobs)
+def using_size(rows):
+    return FULL_W, ROW_H * len(rows)
 
 
-def draw_jobs(view, jobs, fonts, dark=True):
-    """A row per (name, place or "", share of every core from 0 to 1, figures)."""
+def draw_using(view, rows, fonts, dark=True):
+    """The rows (dropdown.Row): name and note, bar, figures."""
     text, note = fonts["text"], fonts["note"]
-    value_x = view.width - max((view.text_width(figures, text) for _, _, _, figures in jobs), default=0)
-    bar_x = value_x - (JOB_BAR_W + JOB_GAP) * SCALE
-    room = bar_x - JOB_GAP * SCALE
-    for i, (name, place, share, figures) in enumerate(jobs):
-        y = i * JOB_H * SCALE
-        text_y = y + (JOB_H * SCALE - text["height"]) // 2
-        name = cards._fit(name, text, room)
+    value_x = view.width - max((view.text_width(row.figures, text) for row in rows), default=0)
+    bar_x = value_x - (ROW_BAR_W + ROW_GAP) * SCALE
+    room = bar_x - ROW_GAP * SCALE
+    for i, row in enumerate(rows):
+        y = i * ROW_H * SCALE
+        text_y = y + (ROW_H * SCALE - text["height"]) // 2
+        name = cards._fit(row.name, text, room)
         view.text(0, text_y, name, TEXT[dark], text)
-        place_x = view.text_width(name, text) + 8 * SCALE
-        if place and room - place_x >= PLACE_MIN_W * SCALE:
-            view.text(place_x, y + (JOB_H * SCALE - note["height"]) // 2 + 1, cards._fit(place, note, room - place_x), MUTED, note)
-        top, bar = y + (JOB_H - JOB_BAR_H) * SCALE // 2, JOB_BAR_W * SCALE
-        view.fill(bar_x, top, bar_x + bar, top + JOB_BAR_H * SCALE, TRACK[dark] + (255,))
-        view.fill(bar_x, top, bar_x + max(2, round(min(1, share) * bar)), top + JOB_BAR_H * SCALE, CPU_COLOR + (255,))
-        view.text(value_x, text_y, figures, TEXT[dark], text)
+        note_x = view.text_width(name, text) + 8 * SCALE
+        if row.note and room - note_x >= NOTE_MIN_W * SCALE:
+            view.text(note_x, y + (ROW_H * SCALE - note["height"]) // 2 + 1, cards._fit(row.note, note, room - note_x), MUTED, note)
+        top, bar = y + (ROW_H - ROW_BAR_H) * SCALE // 2, ROW_BAR_W * SCALE
+        view.fill(bar_x, top, bar_x + bar, top + ROW_BAR_H * SCALE, TRACK[dark] + (255,))
+        view.fill(bar_x, top, bar_x + max(2, round(min(1, row.share) * bar)), top + ROW_BAR_H * SCALE, (OUTSIDE_COLOR if row.outside else CPU_COLOR) + (255,))
+        view.text(value_x, text_y, row.figures, TEXT[dark], text)
 
 
 # ---------- the battery ----------

@@ -3,8 +3,8 @@
 Nothing here touches the real history or the running monitor: the history module is pointed at a
 temporary folder and the monitor under test writes into a list.
 """
-import base64, json, os, plistlib, struct, sys, tempfile, threading, time, types
-LIB = os.path.expanduser("~/Library/Application Support/SwiftBar/lib")
+import base64, json, os, plistlib, sqlite3, struct, subprocess, sys, tempfile, threading, time, types
+LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")   # this copy of the repo
 sys.path.insert(0, LIB)
 import cards
 import chart
@@ -18,6 +18,7 @@ import pressure_history as h
 import pressure_monitor as p
 import supervisor
 import tabs
+import threads
 import work
 
 # ---- other Macs: never the real settings, selection or peer copies
@@ -185,7 +186,7 @@ def made(battery=None, samples=None, **fields):
     latest = {"t": 1000.0, "up": 1000.0, "load": 3.2, "delay": 0.01, "cpu": 20.0, "gpu": 5, "mem": 30, "sw": 0, "w": 60.0, "mw": 45.0, "cw": 12.0, "gw": 0.4, "bp": battery["percent"] if battery else None}
     reading = {"samples": [dict(latest, **sample) for sample in samples or [{}]], "cores": 8, "delay": 0.01, "groups": cores.layout([("Performance", 4, 4), ("Efficiency", 4, 4)], 8),
                "busy": [20] * 8, "clusters": [], "temp": None, "fans": None, "heat": 0, "memory": {"pressure": 30, "level": 1, "ram": 16e9, "swap_used": 0}, "disk": None,
-               "battery": battery, "jobs": [], "timeline": None, "conditions": None, "error": None, "freeze_image": None}
+               "battery": battery, "jobs": [], "threads": None, "timeline": None, "conditions": None, "error": None, "freeze_image": None}
     reading.update(fields)
     return reading
 def shown(lines): return [line.split(" | ")[0] for line in lines if not line.startswith("| image=")]
@@ -391,7 +392,7 @@ fanned.cores = 18
 fanned.core_groups, fanned.core_busy = groups, [100] * 6 + [62, 40, 0, 1, 100, 3] * 2
 fanned.power.fan_list, fanned.power.temp_c, fanned.cpu_power = [(4307.0, 7826.0), (4658.0, 7826.0)], 105.6, FakeCpuPower()
 fanned.gpu, fanned.gpu_w = 7, 0.1
-fanned.jobs = [work.Work("Tests", "checkout-flow", 280.0, 1.8e9), work.Work("iOS Simulator", None, 161.0, 0.5e9)], up
+fanned.programs = p.Programs([work.Work("Tests", "checkout-flow", 280.0, 1.8e9), work.Work("iOS Simulator", None, 161.0, 0.5e9)], None, up)
 fanned.tick(time.time(), up)
 fanned.samples[-1]["load"] = 431.2
 reading = fanned.reading()
@@ -410,9 +411,11 @@ results += [check("the cards in their order", [section.split(" ")[0] + " " + sec
             check("under the graph: the CPU as the mean of the columns over it, the GPU with its watts", [text for text, _ in dropdown.use_legend(reading)], ["CPU 56%", "GPU 7% · 0.1 W", "last 10 min · top 100%"]),
             check("the graph's newest reading at its right edge, older ones placed, those out of the window dropped",
                   dropdown.use_points([{"t": 399.0 - 600}, {"t": 100.0, "cpu": 5.0, "gpu": 1}, {"t": 400.0, "cpu": 6.0}]), [(0.5, 5.0, 1), (1.0, 6.0, None)]),
-            check("jobs: one drawing for their rows, and the card opens Activity Monitor", (sections[2].split("\n")[1], dropdown.ACTIVITY_MONITOR in sections[2]), ("| image=@jobs width=476 height=36", True)),
-            check("jobs: name, branch, share of every core, figures", dropdown.drawers(reading)["@jobs"][0], (repr([("Tests", "checkout-flow", 2.8 / 18, "2.8 cores · 1.8 GB"), ("iOS Simulator", "", 1.61 / 18, "1.6 cores · 500 MB")]),)),
-            check("no jobs read yet, or an old list: no card for them", [any(line.startswith("Using the CPU") for line in dropdown.lines(r)) for r in (made(jobs=None), made(jobs=[]), (setattr(fanned, "jobs", (fanned.jobs[0], up - p.JOBS_FRESH_S - 1)), fanned.reading())[1])], [False] * 3)]
+            check("jobs: one drawing for their rows; the card opens its larger view in the page, Activity Monitor in the native menu", (sections[2].split("\n")[1], dropdown.ACTIVITY_MONITOR in sections[2], " more=true " in sections[2]),
+                  ("| image=@using width=476 height=36", True, True)),
+            check("jobs: name, branch, share of every core, figures", dropdown.using_rows(reading), [("Tests", "checkout-flow", 2.8 / 18, "2.8 cores · 1.8 GB", False), ("iOS Simulator", "", 1.61 / 18, "1.6 cores · 500 MB", False)]),
+            check("jobs: drawn again when a row changes", dropdown.drawers(reading)["@using"][0], (repr(dropdown.using_rows(reading)),)),
+            check("no jobs read yet, or an old list: no card for them", [any(line.startswith("Using the CPU") for line in dropdown.lines(r)) for r in (made(jobs=None), made(jobs=[]), (setattr(fanned, "programs", fanned.programs._replace(up=up - p.JOBS_FRESH_S - 1)), fanned.reading())[1])], [False] * 3)]
 
 # ---- the top card: the worst thing first
 hot, low = {"heat": 2}, dict(unplugged, percent=14, wh=10.0)
@@ -486,13 +489,74 @@ results += [check("places: the branch without its prefix; the project on its mai
             check("asking macOS whether a folder may be read answers yes or no, and shows nothing", isinstance(work.permitted(work.FULL_ACCESS), bool), True),
             check("this process's own folder is found; another user's is not", (work.folder_of(os.getpid()) == os.getcwd(), work.folder_of(1)), (True, None))]
 
+# ---- the T3 Code threads behind the processes
+t3_database = work_dir + "/state.sqlite"
+with sqlite3.connect(t3_database) as made_up:
+    made_up.execute("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT)")
+    made_up.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, payload_json TEXT)")
+    made_up.execute("INSERT INTO projection_projects VALUES ('shop', 'Shop')")
+    for thread, title, relation, parent in (("main", "Checkout | flow", None, None), ("helper", "Review", "subagent", "main"), ("deep", "Check", "subagent", "helper"),
+                                            ("fork", "Other way", "fork", "main"), ("orphan", "Lost parent", "subagent", "gone"), ("idle", "Quiet", None, None)):
+        made_up.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, 'shop', ?, ?)", (thread, title, json.dumps({"lineage": {"relationshipToParent": relation, "parentThreadId": parent}})))
+made_up.close()
+with open(work_dir + "/not-a-database", "w") as f: f.write("text " * 300)
+sqlite3.connect(work_dir + "/empty.sqlite").close()
+running = work.parse_ps("""  1     0   0.0   100 /sbin/launchd
+ 10     1   2.0   200 claude --output-format stream-json
+ 11    10   0.0   100 /bin/zsh -c pnpm test
+ 12    11 150.0  1000 node /x/node_modules/vitest/vitest.mjs run
+ 13    12  90.0  1000 (node)
+ 20     1 120.0  2000 node /x/node_modules/.bin/tsc
+ 21     1  40.0  2000 node /x/node_modules/vitest/vitest.mjs run
+ 30     1   1.0  3000 claude --output-format stream-json
+ 40     1  80.0  4000 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+ 41     1   3.0  4000 /usr/libexec/trustd
+ 50     1  60.0  5000 node server.mjs""")
+ids = {10: "main", 12: "main", 13: "main", 20: "helper", 21: "deep", 30: "idle", 50: "another T3"}
+used = threads.usage(running, own_id=ids.get, lookup=lambda found: threads.sidebar_threads(found, t3_database))
+labelled = subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(30)"], env={"T3CODE_THREAD_ID": "thread:1", "OTHER": "x"}, stdout=subprocess.PIPE)
+plain = subprocess.Popen(["/bin/sleep", "30"], env={"T3CODE_THREAD_ID": "thread:1"})
+labelled.stdout.readline()
+read_ids = threads.thread_id(labelled.pid), threads.thread_id(plain.pid), threads.thread_id(1)
+through_parent = threads.owners([(labelled.pid, 1, 0, 0, ""), (plain.pid, labelled.pid, 0, 0, ""), (1, 0, 0, 0, "")])
+for process in (labelled, plain): process.kill(); process.wait()
+labelled.stdout.close()
+busy_reading = made(threads=used, jobs=work.jobs(running, 10, folder=lambda pid: None))
+quiet_reading = made(threads=used._replace(threads=[used.threads[-1]]), jobs=busy_reading["jobs"])
+app_reading = made(threads=used._replace(others=[work.Work("Google Chrome", None, 900.0, 1)]), jobs=busy_reading["jobs"])
+results += [check("threads: the id in a process's own environment; hidden for macOS's own programs and another user's", read_ids, ("thread:1", None, None)),
+            check("threads: a process without one belongs to its nearest parent's thread", through_parent, {labelled.pid: "thread:1", plain.pid: "thread:1"}),
+            check("threads: helpers count as the sidebar thread that started them, a fork as its own, a lost parent leaves the helper",
+                  threads.sidebar_threads(["main", "helper", "deep", "fork", "orphan", "unknown"], t3_database),
+                  {"main": ("main", "Checkout | flow", "Shop"), "helper": ("main", "Checkout | flow", "Shop"), "deep": ("main", "Checkout | flow", "Shop"), "fork": ("fork", "Other way", "Shop"), "orphan": ("orphan", "Lost parent", "Shop")}),
+            check("threads: no database, not one, or without T3's tables: no answer, and none is made", (
+                [threads.sidebar_threads(["main"], work_dir + name) for name in ("/none.sqlite", "/not-a-database", "/empty.sqlite")], os.path.exists(work_dir + "/none.sqlite")), ([None] * 3, False)),
+            check("threads: CPU and memory over all of a thread's processes, what it runs busiest first, ended ones left out", used.threads,
+                  [threads.Thread("Checkout | flow", "Shop", 312.0, 5300 * 1024, ["Tests", "Typecheck"]), threads.Thread("Quiet", "Shop", 1.0, 3000 * 1024, [])]),
+            check("threads: the rest, a thread this T3 does not know included", ([job.name for job in used.others], used.others_percent), (["Google Chrome", "server.mjs"], 143.0)),
+            check("threads: none running, or T3's database unread: no answer", (threads.usage(running, own_id=lambda pid: None), threads.usage(running, own_id=ids.get, lookup=lambda found: None)), (None, None)),
+            check("the card names the busy threads and sums up the rest; an idle thread is left out", (shown(dropdown.using_lines(busy_reading)), dropdown.using_rows(busy_reading)),
+                  (["Threads using the CPU"], [("Checkout | flow", "", 3.12 / 8, "3.1 cores · 5 MB", False), ("Everything else", "Google Chrome, server.mjs", 1.43 / 8, "1.4 cores", True)])),
+            check("the card keeps to its rows with many threads", len(dropdown.using_rows(made(threads=used._replace(threads=used.threads[:1] * 9)))), dropdown.JOBS + 1),
+            check("no thread busy, or no T3 Code: the card shows the jobs as before", [(shown(dropdown.using_lines(r)), dropdown.using_rows(r)[0].name) for r in (quiet_reading, dict(busy_reading, threads=None))],
+                  [(["Using the CPU"], "Tests")] * 2),
+            check("the top card names the busiest thread, or an app that uses more", [shown(dropdown.status_lines(r))[1] for r in (busy_reading, app_reading, quiet_reading)],
+                  ["Busiest thread: Checkout ¦ flow · 3.1 cores", "Busiest job: Google Chrome · 9.0 cores", "Busiest job: Tests · 1.9 cores"]),
+            check("the larger view: every thread with what it runs and its project, the rest, then the processes",
+                  [(section["title"], section["side"], section["under"], [(row["name"], row["note"], row["figures"]) for row in section["rows"]][:3]) for section in dropdown.detail(busy_reading)],
+                  [("T3 Code threads", "1 busy · 1 idle", True, [("Checkout | flow", "Tests, Typecheck · Shop", "3.1 cores · 5 MB"), ("Quiet", "Shop", "idle · 3 MB"), ("Everything else", "Google Chrome, server.mjs", "1.4 cores")]),
+                   ("Processes", "by tool and branch", False, [("Tests", "", "1.9 cores · 3 MB"), ("Typecheck", "", "1.2 cores · 2 MB"), ("Google Chrome", "", "0.8 cores · 4 MB")])]),
+            check("the larger view without T3 Code: the processes alone; before the first reading: none", ([section["title"] for section in dropdown.detail(dict(busy_reading, threads=None))], dropdown.detail(made(jobs=None))), (["Processes"], None)),
+            check("the larger view reaches another Mac unchanged", peers.detail_rows(json.loads(json.dumps(dropdown.detail(busy_reading)))), dropdown.detail(busy_reading)),
+            check("anything else from another Mac is no larger view", [peers.detail_rows(value) for value in (None, [], "text", [{"title": "x"}], [{"title": "x", "side": "", "under": True, "rows": [{"name": "a", "note": "", "share": "wide", "figures": "", "outside": False}]}])], [None] * 5)]
+
 # ---- the dropdown drawn as cards
 sample = ["Fans 2,500 rpm · 32% of max speed · heat fair | color=#30d158 size=13", "---",
           "CPU load 5.2 · 0.3× cores | color=#30d158 size=13", "| image=@cores width=100 height=30", "3 of 18 cores busy · CPU 15 W | size=12 " + dropdown.TEXT,
           "▁▂▃▄▅▆▇█  ▁ | font=Menlo size=12 trim=false color=#30d158", "Last 10 min · full bar = 18 cores | size=11 " + dropdown.MUTED, "---",
           "Last 48 hours · T3 did not freeze | size=13 " + dropdown.TEXT, "| image=@chart width=50 height=20 href=file:///x.html webview=true webvieww=640 webviewh=344",
           "When T3 freezes · last 7 days | " + dropdown.TEXT, "--Most freezes: none | size=13", "--Open data folder | href=file:///d/", "---",
-          "Using the CPU | size=13 " + dropdown.TEXT + " " + dropdown.ACTIVITY_MONITOR, "| image=@cores width=100 height=30"]
+          "Using the CPU | size=13 " + dropdown.TEXT + " more=true " + dropdown.ACTIVITY_MONITOR, "| image=@cores width=100 height=30"]
 drawings = []
 drawers = {"@cores": ((1,), lambda view, dark: drawings.append(("@cores", view.width, view.height)) or view.fill(0, 0, 20, 20, (255, 0, 0, 255))),
            "@chart": ((1,), lambda view, dark: drawings.append(("@chart", view.width, view.height)))}
@@ -506,6 +570,7 @@ results += [check("each section becomes one card; a row with a submenu stays a n
             check("a card takes its section's click: the chart opens larger, the jobs open Activity Monitor; others have none",
                   [("href=file:///x.html webview=true webvieww=640 webviewh=344" in c, "bash=/usr/bin/open" in c) for c in cards_only],
                   [(False, False), (False, False), (True, False), (False, True)]),
+            check("a card with a larger view says so to the page", [cards.parse(c)[1].get("more") for c in cards_only], [None, None, None, "true"]),
             check("cards are PNGs as wide as the card, drawings get their size in pixels", (first_card[:8], cards_only[1].split(" ")[2], ("@cores", 200, 60) in drawings, ("@chart", 100, 40) in drawings),
                   (b"\x89PNG\r\n\x1a\n", "width=%d" % cards.WIDTH, True, True)),
             check("an unchanged section is not drawn again", (again == out, len(drawings)), (True, 3)),
@@ -514,7 +579,7 @@ results += [check("each section becomes one card; a row with a submenu stays a n
             check("long notes wrap after a dot, long lines end in an ellipsis", (cards._wrap("aaaa · bbbb · cccc", atlas["note"], cards._width("aaaa · bbbb ·", atlas["note"]) + 1),
                                                                              cards._fit("abcdefgh", atlas["text"], cards._width("abc…", atlas["text"]))),
                   (["aaaa · bbbb ·", "cccc"], "abc…")),
-            check("characters a font lacks are drawn as ?", cards._known("node ✓", atlas["text"]), "node ?")]
+            check("characters a font lacks: without the accent, a plain quote or dash, else a ?", [cards._known(text, atlas["text"]) for text in ("node ✓", "Été à l’école — “ok”")], ["node ?", "Ete a l'ecole – \"ok\""])]
 head_placed = []
 head_card = cards.render(["RAM pressure 57% · warning | size=13 color=#ffd60a", "| image=@disk width=110 height=18 beside=true", "note | size=11"],
                          {"@disk": ((1,), lambda view, dark: head_placed.append((view.x, view.y, view.width, view.height, view.font is atlas["head"])))}, True, atlas)
@@ -573,7 +638,7 @@ results += [check("a newer reading moves the menu bar, not the tab alone: the ta
                   [49, 90, 44.0, 9.4, 52.1]),
             check("a copy kept for drawing holds no earlier copy", [getattr(one_reading.still, name) for name in ("still", "drawn", "body_drawn", "peer_drawn")], [None] * 4)]
 one_reading.draw_peer_cards(True)
-peer_pill, peer_body, _ = one_reading.drawn_for_peer(True)
+peer_pill, peer_body, _, _ = one_reading.drawn_for_peer(True)
 results += [check("another Mac gets the pill of the reading its cards were drawn from", (peer_pill, peer_body.startswith("| image=")), (one_reading.still.own_pill(), True))]
 waiting = p.Monitor(write=[].append, power=False)
 began = time.monotonic(); waiting.wait_for_cards(); waited = time.monotonic() - began
@@ -653,7 +718,7 @@ metered.memory, metered.heat = p.memory_stats(), 1
 for second in range(6): metered.tick(time.time(), up + second)
 results += [check("the SMC's system watts are averaged per reading and queued for the history", (metered.samples[-1]["mw"], metered.rows.queue[-1][2]["power"]), (20.6, 20.6))]
 metered.report = report
-metered.jobs = [work.Work("Tests", "x", 280.0, 1)], up + 6
+metered.programs = p.Programs([work.Work("Tests", "x", 280.0, 1)], None, up + 6)
 mlines = dropdown.lines(metered.reading())
 
 # ---- tooltips: an ⓘ on every card, the explanation when the pointer rests on it
@@ -756,13 +821,13 @@ def ask(path, token="t0ken"):
 status_before = ask("/dropdown?dark=0")[0]
 asks_before = server.asks
 pill_answer = ask("/pill")
-drawn[0] = ([("38 · 58W", "#30d158")], "| image=PNG width=500 height=90\n", 42.0)
+drawn[0] = ([("38 · 58W", "#30d158")], "| image=PNG width=500 height=90\n", 42.0, dropdown.detail(busy_reading))
 status, answer = ask("/dropdown?dark=0")
 results += [check("a wrong token gets nothing, and asks for no drawing", (ask("/dropdown", "wrong")[0], ask("/pill", "wrong")[0], server.asks), (403, 403, 2)),
             check("before the first drawing: try again later; the ask counted, so the monitor draws", (status_before, asks_before), (503, 1)),
             check("the pill alone, which draws nothing", (pill_answer[0], json.loads(pill_answer[1]), server.asks >= 1), (200, {"name": "MacBook Pro", "pill": [["40 · 60W", "#30d158"]]}, True)),
-            check("the right token gets the dropdown with the pill of the same reading, not the newest, its summary time and the Mac's name", (status, json.loads(answer)),
-                  (200, {"name": "MacBook Pro", "pill": [["38 · 58W", "#30d158"]], "body": "| image=PNG width=500 height=90\n", "chart_at": 42.0})),
+            check("the right token gets the dropdown with the pill of the same reading, not the newest, its summary time, its larger view and the Mac's name", (status, json.loads(answer)),
+                  (200, {"name": "MacBook Pro", "pill": [["38 · 58W", "#30d158"]], "body": "| image=PNG width=500 height=90\n", "chart_at": 42.0, "detail": dropdown.detail(busy_reading)})),
             check("the asker's appearance is kept for the next drawing", server.dark, False),
             check("the chart page", ask("/chart"), (200, b"<p>chart</p>")),
             check("anything else: not found", ask("/other")[0], 404)]
@@ -793,7 +858,7 @@ def fake_fetch(peer, path):
     if fail[0] is True: raise OSError("no route")
     if path == "/chart": return b"<p>air chart</p>"
     if path == "/pill": return json.dumps({"name": peer["name"], "pill": [["2.3", "#30d158"]]}).encode()
-    return json.dumps({"name": "MacBook Air", "pill": [["2.4", "#30d158"]], "body": "| image=X href=file:///Users/someone/Library/Application%20Support/SwiftBar/data/pressure/chart.html webview=true\n", "chart_at": 7.0}).encode()
+    return json.dumps({"name": "MacBook Air", "pill": [["2.4", "#30d158"]], "body": "| image=X href=file:///Users/someone/Library/Application%20Support/SwiftBar/data/pressure/chart.html webview=true\n", "chart_at": 7.0, "detail": dropdown.detail(busy_reading)}).encode()
 one = dict(good, port=1)
 viewer = peers.Viewer(one, lambda: opened[0], lambda: False, 5, clock=lambda: clock[0], fetch=fake_fetch)
 for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
@@ -822,7 +887,8 @@ results += [check("while this Mac's own dropdown is shown, only the Air's pill i
                   [("MacBook Air", "/dropdown?dark=0")] * 2 + [("MacBook Air", "/chart")]),
             check("its dropdown's pill updates its tab", viewer.pills["MacBook Air"], [("2.4", "#30d158")]),
             check("its chart's click opens the copy here", viewer.body, "| image=X href=file://%s webview=true\n" % air_chart.replace(" ", "%20")),
-            check("the copy of its chart page", open(air_chart).read(), "<p>air chart</p>")]
+            check("the copy of its chart page", open(air_chart).read(), "<p>air chart</p>"),
+            check("its larger view is kept with its dropdown", viewer.details, {"MacBook Air": dropdown.detail(busy_reading)})]
 del calls[:]
 clock[0] += 3; viewer.step()
 clock[0] += 3; viewer.step()
@@ -904,7 +970,7 @@ results.append(check("the tabs draw as wide as the cards and HEIGHT tall, in bot
 import web
 own_body = "\n".join([
     '| image=AAA width=500 height=55 tooltip="Delay: how late.\\nIt is the lag."',
-    '| image=BBB width=500 height=89 bash=/usr/bin/open param1=-b param2=com.apple.ActivityMonitor terminal=false tooltip="Top"',
+    '| image=BBB width=500 height=89 bash=/usr/bin/open param1=-b param2=com.apple.ActivityMonitor terminal=false more=true tooltip="Top"',
     '| image=CCC width=500 height=196 href=file:///x/data/pressure/chart.html webview=true webvieww=640 webviewh=476',
     '---',
     'What makes T3 freeze · last 7 days | color=#1d1d1f,#f2f2f7 tooltip="Which slow-down"',
@@ -920,7 +986,8 @@ results += [check("web: a card per image line, a row with its submenu, text othe
             check("web: this Mac's clicks carry an id, the chart opens in the page, a picture comes as data",
                   (mine[1]["act"] == monitor_id, mine[2]["chart"], mine[2]["act"], mine[3]["kids"][1]["act"] is not None, mine[0]["src"][:22]),
                   (True, True, None, True, "data:image/png;base64,")),
-            check("web: another Mac's dropdown runs nothing here; its chart still opens", (theirs[1]["act"], theirs[3]["kids"][1]["act"], theirs[2]["chart"]), (None, None, True)),
+            check("web: another Mac's dropdown runs nothing here; its chart and its larger view still open", (theirs[1]["act"], theirs[3]["kids"][1]["act"], theirs[2]["chart"], theirs[1]["more"]), (None, None, True, True)),
+            check("web: only the card with a larger view opens one", [block.get("more") for block in mine[:3]], [False, True, False]),
             check("web: a click is found by its id when the lines around it change",
                   web.find_action("\n".join(reversed(own_body.split("\n"))), monitor_id)["param2"], "com.apple.ActivityMonitor"),
             check("web: an unknown id finds nothing", web.find_action(own_body, "0" * 12), None)]
@@ -933,7 +1000,7 @@ with open(web_chart, "w") as f: f.write("<p>own chart</p>")
 web_clock = [100.0]
 page_state = {"dark": True, "shown": "this", "tabs": [{"key": "0", "name": "MacBook Air", "pill": [["2.3", "#30d158"]], "silent": False},
                                                       {"key": "this", "name": "MacBook Pro", "pill": [["40 · 60W", "#30d158"]], "silent": False}],
-              "bodies": {"this": own_body, "0": "| image=EEE width=500 height=70\n"}, "silent": {"this": None, "0": None}, "due": set()}
+              "bodies": {"this": own_body, "0": "| image=EEE width=500 height=70\n"}, "details": {"this": dropdown.detail(busy_reading), "0": None}, "silent": {"this": None, "0": None}, "due": set()}
 page_server = web.Server(lambda: page_state, lambda key: web_chart if key == "this" else None, key_file=web_dir + "/web.json", clock=lambda: web_clock[0])
 bound = page_server.bind()
 threading.Thread(target=page_server.serve, daemon=True).start()
@@ -950,6 +1017,9 @@ def open_page(path, key=None, host=None, method="GET", in_address=None):
 first_page = open_page("/")
 version = json.loads(open_page("/state")[1])["views"]["this"]["v"]
 held = json.loads(open_page("/state?have=this:" + version)[1])["views"]
+page_state["details"]["this"] = dropdown.detail(quiet_reading)
+detail_moved = json.loads(open_page("/state?have=this:" + version)[1])["views"]
+page_state["details"]["this"] = dropdown.detail(busy_reading)
 for name in os.listdir(peers.SELECT_DIR): os.remove(os.path.join(peers.SELECT_DIR, name))
 selected = (open_page("/select?mac=0", method="POST")[0], os.path.exists(peers.select_file("0")), open_page("/select?mac=9", method="POST")[0])
 acted = (open_page("/act?id=" + monitor_id, method="POST")[0], [r.get("param2") for r in ran],
@@ -965,6 +1035,8 @@ results += [check("web: listens on 127.0.0.1 only", (bound, page_server.httpd.se
                   (first_page[0], b'"shown":"this"' in first_page[1], b"/*STATE*/" not in first_page[1], first_page[2].get("Cache-Control"),
                    "default-src 'none'" in first_page[2].get("Content-Security-Policy", "")), (200, True, True, "no-store", True)),
             check("web: a Mac the page already holds is not sent again", ("blocks" in held["this"], "blocks" in held["0"]), (False, True)),
+            check("web: the larger view comes with the cards, again when it alone changed; a Mac without one sends none",
+                  (json.loads(open_page("/state")[1])["views"]["this"]["detail"] == dropdown.detail(busy_reading), "detail" in held["this"], detail_moved["this"].get("detail") == dropdown.detail(quiet_reading), held["0"]["detail"]), (True, False, True, None)),
             check("web: a tab click shows that Mac (its selection file); an unknown Mac is refused", selected, (204, True, 404)),
             check("web: a click runs this Mac's action; the chart's is the page's own", acted, (204, ["com.apple.ActivityMonitor"], 404)),
             check("web: the page's calls need the key in their header, not in the address (a sandboxed chart knows that one)",
@@ -1099,7 +1171,7 @@ quick_waits = len(waits)
 late.drawn_for_peer(False, quick=True)
 results += [check("another Mac gets the cards drawn last when a drawing is slow, but none from long before", sent_for, [True, True, False]),
             check("a page that opens there gets this Mac's own cards at once, without its clicks", (quick_answer, quick_waits),
-                  (([("2", figures.GREEN)], "| image=OWN width=500 height=70 tooltip=\"Jobs\"\n", 7.0), 0)),
+                  (([("2", figures.GREEN)], "| image=OWN width=500 height=70 tooltip=\"Jobs\"\n", 7.0, None), 0)),
             check("drawn in the other appearance only: it waits for a drawing", len(waits), 1)]
 
 # ---- the plugin script: one copy at a time, SwiftBar started again after a crash (temp folders only)

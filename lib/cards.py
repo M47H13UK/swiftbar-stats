@@ -7,8 +7,11 @@ rounded border. A drawing line with `beside=true` sits on the line of text befor
 its font (a second colour on a heading). A line with a submenu stays a native menu row after its card, and a card takes its section's
 first click action (href= or bash=), so the whole card is the button. A card also takes its section's
 first tooltip= and then carries an ⓘ at its top right: macOS shows the tooltip while the pointer rests
-anywhere on the card, since a menu item is one image.
+anywhere on the card, since a menu item is one image. A more=true in its section, which SwiftBar ignores, tells
+the web page (web.py) that a click on the card opens its larger view.
 """
+
+import unicodedata
 
 import chart
 import pill
@@ -28,6 +31,7 @@ BLOCKS = "▁▂▃▄▅▆▇█"
 ACTION_KEYS = ("href", "bash", "param1", "param2", "param3", "terminal", "webview", "webvieww", "webviewh")
 COLOURS = {True: {"card": (30, 30, 32), "edge": (74, 74, 78), "text": (242, 242, 247)},
            False: {"card": (250, 250, 252), "edge": (200, 200, 206), "text": (29, 29, 31)}}
+PLAIN = {"‘": "'", "’": "'", "“": '"', "”": '"', "—": "–"}   # what stands in for a character the glyph atlas lacks
 CACHE_SIZE = 32
 
 _cache = {}
@@ -54,7 +58,8 @@ def assemble(lines, drawers, dark):
                 if len(_cache) >= CACHE_SIZE:
                     _cache.clear()
                 _cache[cache_key] = image
-            out.append("| image=%s width=%d height=%d%s%s" % (image + (_action(card), _tooltip(card))))
+            more = " more=true" if any(parse(line)[1].get("more") == "true" for line in card) else ""
+            out.append("| image=%s width=%d height=%d%s%s%s" % (image + (_action(card), more, _tooltip(card))))
         out += native
     return out
 
@@ -214,7 +219,12 @@ def _colour(value, dark):
 
 
 def _known(text, font):
-    return "".join(character if character in font["glyphs"] else "?" for character in text)
+    """`text` in the characters the font has: an accented letter without its accent, a curly quote or a long dash
+    as the plain one, anything else as "?"."""
+    def known(character):
+        plain = PLAIN.get(character) or unicodedata.normalize("NFKD", character)[0]
+        return next((one for one in (character, plain) if one in font["glyphs"]), "?")
+    return "".join(known(character) for character in text)
 
 
 def _width(text, font):

@@ -5,6 +5,7 @@ Each Mac's monitor answers on its own Tailscale address (100.x.y.z), never on th
   GET /dropdown?dark=1   its pill, and its dropdown of the latest reading, in the asker's appearance;
                          with &quick=1 as drawn already, up to 15 s ago, to open at once
   GET /chart             its larger 48-hour chart page
+With the dropdown comes the larger view of what uses the CPU (dropdown.detail), as plain rows.
 A request is answered only when it comes from a Mac in the settings and carries the shared token.
 Each ask for the dropdown makes the answering Mac draw its latest reading, so it draws only as often as
 it is asked, and the pill in the answer comes from the same reading as the dropdown.
@@ -110,11 +111,22 @@ def pill_parts(value):
     return parts if ok else None
 
 
+def detail_rows(value):
+    """A peer's larger view of what uses the CPU (dropdown.detail) as plain text and numbers, or None when it is
+    not one, as from a Mac that does not send it yet."""
+    try:
+        return [{"title": str(section["title"]), "side": str(section["side"]), "under": bool(section["under"]), "rows": [
+            {"name": str(row["name"]), "note": str(row["note"]), "share": float(row["share"]), "figures": str(row["figures"]),
+             "outside": bool(row["outside"])} for row in section["rows"]]} for section in value] or None
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 # ----- the answering side -----
 
 class Server:
     """Answers the other Macs on this Mac's Tailscale address. `pill()` returns this Mac's menu bar pill as
-    [(text, colour)]; `dropdown(dark, quick)` returns (the pill, the dropdown, its summary time) of one
+    [(text, colour)]; `dropdown(dark, quick)` returns (the pill, the dropdown, its summary time, its larger view) of one
     reading, or None when nothing recent is drawn; `quick`: as drawn already. `asks` counts the asks for the dropdown: the monitor draws it when it
     changes, in `dark`, the appearance last asked for. `chart_path` is its chart page."""
 
@@ -170,7 +182,7 @@ class Server:
                     drawn = server.dropdown(server.dark, "quick" in query)
                     if drawn is None:
                         return self.reply(503)
-                    return self.json({"name": server.config["name"], "pill": drawn[0], "body": drawn[1], "chart_at": drawn[2]})
+                    return self.json({"name": server.config["name"], "pill": drawn[0], "body": drawn[1], "chart_at": drawn[2], "detail": drawn[3]})
                 if url.path == "/chart":
                     try:
                         with open(server.chart_path, "rb") as f:
@@ -212,6 +224,7 @@ class Viewer:
         self.shown = None                      # the peer shown, or None for this Mac
         self.body = None                       # its dropdown, rewritten for this Mac
         self.bodies = {}                       # peer name -> its last dropdown, rewritten for this Mac
+        self.details = {}                      # peer name -> that dropdown's larger view (detail_rows), or None
         self.read_at = {}                      # peer name -> wall time of the ask that brought its last dropdown
         self.pills = {}                        # peer name -> its last pill
         self.failing = {}                      # peer name -> wall time of its first failed ask since its last answer
@@ -276,7 +289,7 @@ class Viewer:
             if parts:
                 self.pills[name] = parts
             if body is not None:                 # right after its pill: they show the same reading
-                self.bodies[name], self.read_at[name] = body, now
+                self.bodies[name], self.details[name], self.read_at[name] = body, detail_rows(answer.get("detail")), now
                 if peer == self.shown:
                     self.body = body
                 self.save_chart(peer, answer.get("chart_at"), now)

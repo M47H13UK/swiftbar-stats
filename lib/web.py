@@ -10,7 +10,8 @@ here (in the menu bar item's link) and names 127.0.0.1 as its host, so a web pag
 neither read it nor click for it. The two pages take the key in their address; the page's own calls
 send it in the X-Key header, which a page from anywhere else cannot send here without a preflight this
 server never answers. A Mac's chart page, which another Mac wrote, runs sandboxed, so knowing the key
-from its address gets it nothing:
+from its address gets it nothing. The larger view of what uses the CPU (dropdown.detail) comes with a Mac's
+blocks, as plain rows the page writes as text:
   GET  /?k=…                  the page, with the first state inside it
   GET  /chart?k=…&mac=…       a Mac's larger chart page
   GET  /state?have=…          the tabs, and each Mac's blocks unless `have` says the page holds them
@@ -87,7 +88,7 @@ def _block(text, params, dark, actions):
     if params.get("image"):
         return {"t": "card", "src": "data:image/png;base64," + params["image"],
                 "h": float(params.get("height", 0) or 0), "tip": _tip(params),
-                "act": None if chart else act, "chart": chart}
+                "act": None if chart else act, "chart": chart, "more": params.get("more") == "true"}
     if not text.strip():
         return None
     size = params.get("size")
@@ -177,8 +178,9 @@ def popover_height(state, screen_h):
 
 class Server:
     """The page's server. `state()` returns {"dark", "shown", "tabs": [{"key", "name", "pill", "silent"}],
-    "bodies": {key: SwiftBar lines or None}, "silent": {key: a sentence or None}, "due": the keys
-    of the Macs whose body is too old to show and asked for}; the key "this" is this Mac's.
+    "bodies": {key: SwiftBar lines or None}, "details": {key: that dropdown's dropdown.detail or None},
+    "silent": {key: a sentence or None}, "due": the keys of the Macs whose body is too old to show and asked
+    for}; the key "this" is this Mac's.
     `chart_path(key)` is a Mac's chart page, or None. `before_open()` runs before the page is first sent,
     to have the cards show the latest reading."""
 
@@ -248,11 +250,11 @@ class Server:
         state = self.state()
         views = {}
         for key, body in state["bodies"].items():
-            body = None if key in state["due"] else body
-            version = hashlib.sha1((body or "").encode()).hexdigest()[:12]
+            body, detail = (None, None) if key in state["due"] else (body, state["details"].get(key))
+            version = hashlib.sha1((body or "").encode() + json.dumps(detail).encode()).hexdigest()[:12]
             view = {"v": version, "silent": state["silent"].get(key), "waiting": body is None}
             if have.get(key) != version:
-                view["blocks"] = blocks(body, state["dark"], key == peers.THIS_MAC)
+                view["blocks"], view["detail"] = blocks(body, state["dark"], key == peers.THIS_MAC), detail
             views[key] = view
         return {"dark": state["dark"], "shown": state["shown"], "tabs": state["tabs"], "views": views,
                 "poll_ms": DUE_POLL_MS if state["due"] else POLL_MS}

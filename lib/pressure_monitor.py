@@ -15,7 +15,8 @@ Battery = its level, kept in the history, and what it still holds, for the time 
          minutes. A part of its own colour in the menu bar pill from BATTERY_ORANGE percent down while it drains.
 Cores  = each core's use, the CPU and GPU watts and the cores' speed (lib/cores.py). CPU watts and speed are
          Apple's powermetrics figures, through a sudoers rule for that one command.
-Jobs   = the programs using the CPU, named by the tool they run and the branch they work in (lib/work.py).
+Threads, jobs = the T3 Code threads using the CPU (lib/threads.py), and the programs, named by the tool they run
+         and the branch they work in (lib/work.py), for a Mac without T3 Code and for the larger view.
 Fans, temperature = each fan's speed against its highest, and the chip's hottest reading, where the Mac has them.
 Disk   = free space on the startup disk (the APFS container all its volumes share), read by the drawing thread:
          a part of its own colour at the end of the menu bar pill under DISK_SHOW_GB, and beside the RAM
@@ -65,6 +66,7 @@ import peers  # noqa: E402
 import pill  # noqa: E402
 import pressure_history as history  # noqa: E402
 import tabs  # noqa: E402
+import threads  # noqa: E402
 import web  # noqa: E402
 import work  # noqa: E402
 from dropdown import CHART_PAGE, GRAPH_WINDOW_S, MUTED, TEXT  # noqa: E402
@@ -105,9 +107,11 @@ CARDS_CLOSED_S = 15      # the cards are redrawn for every reading while the dro
 PEER_WAIT_S = 1          # a page that opens on another Mac waits this long more for that Mac's dropdown
 FRESH_WAIT_S = 0.8       # a page that opens, or another Mac that asks, waits this long for the latest reading's cards
 
-# The dropdown as last drawn: the reading it shows, this Mac's pill, the cards' SwiftBar lines, and the tabs' line
-# (None without other Macs).
-Drawn = collections.namedtuple("Drawn", "still pill body tabs dark", defaults=(True,))
+# The dropdown as last drawn: the reading it shows, this Mac's pill, the cards' SwiftBar lines, the tabs' line
+# (None without other Macs), and the larger view of what uses the CPU (dropdown.detail).
+Drawn = collections.namedtuple("Drawn", "still pill body tabs dark detail", defaults=(True, None))
+# What the last `ps` that answered said: work.jobs(), threads.usage(), and when, in awake seconds.
+Programs = collections.namedtuple("Programs", "jobs threads up")
 
 
 # ---------- collectors ----------
@@ -572,7 +576,7 @@ class Monitor:
         self.wake = threading.Event()                      # set to have the dropdown drawn now, not at the next turn
         self.freeze_image = None                           # the freeze card as (base64 PNG, width, height)
         self.freeze_key = None                             # (summary time, dark) it was drawn for
-        self.jobs = (None, 0.0)                            # (work.jobs() of the last `ps` that answered, awake seconds)
+        self.programs = Programs(None, None, 0.0)
         self.report = None
         self.menu_windows = (0, 0.0)                       # (count, awake seconds when counted)
         self.rows = queue.Queue()                          # history rows waiting to be written
@@ -703,11 +707,12 @@ class Monitor:
 
     def reading(self):
         """What the dropdown shows (lib/dropdown.py), as this monitor, or a copy of it, has it."""
-        report, (jobs, jobs_up) = self.report or {}, self.jobs
+        report, programs = self.report or {}, self.programs
+        fresh = self.samples[-1]["up"] - programs.up <= JOBS_FRESH_S
         timeline = report.get("timeline")
         return {"samples": self.samples, "cores": self.cores, "delay": self.delay, "groups": self.core_groups, "busy": self.core_busy,
                 "clusters": self.clusters, "temp": self.temp, "fans": self.fans, "heat": self.heat, "memory": self.memory, "disk": self.disk,
-                "battery": self.battery, "jobs": jobs if self.samples[-1]["up"] - jobs_up <= JOBS_FRESH_S else None,
+                "battery": self.battery, "jobs": programs.jobs if fresh else None, "threads": programs.threads if fresh else None,
                 "timeline": history.up_to_now(timeline, self.samples) if timeline else None, "conditions": report.get("conditions"),
                 "error": report.get("error"), "freeze_image": self.freeze_image}
 
@@ -718,14 +723,14 @@ class Monitor:
         still = self.still
         lines = still.card_lines(dark)
         if lines is not None:
-            self.drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", self.draw_tabs(still.own_pill()), dark)
+            self.drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", self.draw_tabs(still.own_pill()), dark, dropdown.detail(still.reading()))
 
     def draw_peer_cards(self, dark):
         """Draw the dropdown for another Mac that shows it, in that Mac's appearance. Runs in the drawing thread."""
         still = self.still
         lines = still.card_lines(dark)
         if lines is not None:
-            self.peer_drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", None, dark)
+            self.peer_drawn = Drawn(still, still.own_pill(), "\n".join(lines) + "\n", None, dark, dropdown.detail(still.reading()))
 
     def card_lines(self, dark):
         """This reading's dropdown as SwiftBar lines with a card per section, or None without the glyph atlas."""
@@ -735,7 +740,7 @@ class Monitor:
         return cards.assemble(dropdown.lines(reading), dropdown.drawers(reading), dark)
 
     def drawn_for_peer(self, dark, quick=False):
-        """What the server sends another Mac: (pill, body, summary time) of the latest reading, or of the
+        """What the server sends another Mac: (pill, body, summary time, larger view) of the latest reading, or of the
         one drawn last when the drawing takes too long. `quick`, for a page that opens there: of the one
         drawn last, for this Mac's own dropdown at most CARDS_CLOSED_S ago, while the latest is drawn. None
         when nothing is drawn from the last peers.OLD_S: the other Mac asks again in a second."""
@@ -748,7 +753,7 @@ class Monitor:
         if drawn is None:
             return None
         report = drawn.still.report
-        return drawn.pill, "\n".join(dropdown.lines_for_peer(drawn.body.split("\n"))), report.get("computed_at") if report else None
+        return drawn.pill, "\n".join(dropdown.lines_for_peer(drawn.body.split("\n"))), report.get("computed_at") if report else None, drawn.detail
 
     def last_drawn(self, dark):
         """The newest cards drawn in that appearance, for here or for another Mac; None without any from the
@@ -828,19 +833,21 @@ class Monitor:
     def web_state(self):
         """What the web page shows (web.Server): the tabs, the shown Mac, and each Mac's dropdown."""
         drawn = self.drawn                               # one read: its pill and its cards belong together
-        own, pill_parts = (drawn.body, drawn.pill) if drawn else (self.body, self.own_pill())
+        own, pill_parts, detail = (drawn.body, drawn.pill, drawn.detail) if drawn else (self.body, self.own_pill(), None)
         if self.viewer is None:
-            return {"dark": self.dark, "shown": peers.THIS_MAC, "tabs": [], "bodies": {peers.THIS_MAC: own}, "silent": {}, "due": set()}
-        viewer, peer_list = self.viewer, self.peer_config["peers"]
-        bodies, silent, due, tab_list = {}, {}, set(), []
+            return {"dark": self.dark, "shown": peers.THIS_MAC, "tabs": [], "bodies": {peers.THIS_MAC: own},
+                    "details": {peers.THIS_MAC: detail}, "silent": {}, "due": set()}
+        viewer = self.viewer
+        bodies, details, silent, due, tab_list = {}, {}, {}, set(), []
         for key, name, parts in self.tab_pills(pill_parts):
             since = None if key == peers.THIS_MAC else viewer.failing.get(name)
-            bodies[key] = own if key == peers.THIS_MAC else viewer.bodies.get(peer_list[int(key)]["name"])
+            bodies[key] = own if key == peers.THIS_MAC else viewer.bodies.get(name)
+            details[key] = detail if key == peers.THIS_MAC else viewer.details.get(name)
             silent[key] = silent_text(name, since, viewer.read_at.get(name)) if since is not None else None
             if key != peers.THIS_MAC and viewer.due(name):
                 due.add(key)
             tab_list.append({"key": key, "name": name, "pill": parts, "silent": since is not None})
-        return {"dark": self.dark, "shown": self.shown_key(), "tabs": tab_list, "bodies": bodies, "silent": silent, "due": due}
+        return {"dark": self.dark, "shown": self.shown_key(), "tabs": tab_list, "bodies": bodies, "details": details, "silent": silent, "due": due}
 
     def web_chart_path(self, key):
         """A Mac's chart page for the web page, by selection key; None for an unknown key."""
@@ -975,7 +982,8 @@ class Monitor:
                 if every("jobs", JOBS_REFRESH_S, now_up):
                     listed = run(JOBS_COMMAND, timeout=JOBS_TIMEOUT_S)
                     if listed:                           # else the Mac is too busy to start `ps`: keep the last ones
-                        self.jobs = work.jobs(work.parse_ps(listed), dropdown.JOBS), awake_seconds()
+                        rows = work.parse_ps(listed)
+                        self.programs = Programs(work.jobs(rows, dropdown.JOBS_LISTED), threads.usage(rows), awake_seconds())
                 if every("appearance", APPEARANCE_REFRESH_S, now_up):
                     self.dark = dark_appearance()
                 if every("screen", SCREEN_REFRESH_S, now_up):
