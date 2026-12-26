@@ -8,12 +8,16 @@ else of an environment is kept: tokens live there too.
 
 A thread's title and project come from T3's database, opened read only. A helper counts as the thread that
 started it, the one in T3's sidebar.
+
+T3 Code opens t3code://threads/<machine id>/<thread id>, starting first when it is closed. The machine id says which
+Mac the thread lives on, so a thread of another Mac opens in this Mac's T3 Code too, when the two are linked there.
 """
 
 import collections
 import contextlib
 import ctypes
 import os
+import re
 import sqlite3
 import urllib.parse
 
@@ -21,6 +25,9 @@ import work
 
 DATABASE = os.path.expanduser("~/.t3/userdata/statev2.sqlite")
 DATABASE_WAIT_S = 1
+MACHINE_FILE = os.path.expanduser("~/.t3/userdata/environment-id")
+OPEN_URL = "t3code://threads/"
+LINK = re.compile(r"[0-9a-f-]{36}/[A-Za-z0-9._~%-]{1,600}")   # what follows OPEN_URL: two percent-encoded ids
 MARK = b"\0T3CODE_THREAD_ID="
 CTL_KERN, KERN_PROCARGS2 = 1, 49
 ARGUMENTS_MAX = 1 << 20      # bytes a process's arguments and environment take at most (kern.argmax)
@@ -32,9 +39,9 @@ THREAD = """SELECT thread.title, project.title, json_extract(thread.payload_json
             LEFT JOIN projection_projects AS project ON project.project_id = thread.project_id
             WHERE thread.thread_id = ?"""
 
-# One thread of T3's sidebar: CPU percent (100 = one core) and memory in bytes over all its processes, and the
-# names of what it runs, busiest first.
-Thread = collections.namedtuple("Thread", "title project percent rss runs")
+# One thread of T3's sidebar: CPU percent (100 = one core) and memory in bytes over all its processes, the names of
+# what it runs, busiest first, and its link (LINK), "" when this Mac's machine id is not known.
+Thread = collections.namedtuple("Thread", "title project percent rss runs link", defaults=("",))
 # Every thread with a running process, busiest first; the busiest jobs outside them, as work.Work, and the CPU
 # percent of everything outside them.
 Usage = collections.namedtuple("Usage", "threads others others_percent")
@@ -96,6 +103,16 @@ def _sidebar_thread(database, thread):
     return shown
 
 
+def link(thread, path=None):
+    """What follows OPEN_URL for a thread of this Mac, or "" when T3's machine id cannot be read."""
+    try:
+        with open(path or MACHINE_FILE) as f:
+            found = "%s/%s" % (f.read().strip(), urllib.parse.quote(thread, safe=""))
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return found if LINK.fullmatch(found) else ""
+
+
 def usage(rows, own_id=thread_id, lookup=sidebar_threads):
     """Usage from parse_ps() rows, or None without T3 Code or a running process of one of its threads."""
     owner = owners(rows, own_id)
@@ -116,7 +133,7 @@ def usage(rows, own_id=thread_id, lookup=sidebar_threads):
         total["rss"] += rss
         if percent >= work.BUSY_PCT:
             total["runs"][work.tool_name(command)[0]] += percent
-    threads = [Thread(title, project, total["percent"], total["rss"], [name for name, _ in total["runs"].most_common()])
-               for (_, title, project), total in totals.items()]
+    threads = [Thread(title, project, total["percent"], total["rss"], [name for name, _ in total["runs"].most_common()], link(thread))
+               for (thread, title, project), total in totals.items()]
     threads.sort(key=lambda thread: (-thread.percent, -thread.rss))
     return Usage(threads, work.jobs(outside, OTHERS), sum(row[2] for row in outside))

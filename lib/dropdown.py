@@ -197,13 +197,13 @@ def busy_threads(reading):
 
 
 # A row of the card of what uses the CPU, and of its larger view: a name, a few quieter words, the share of every
-# core from 0 to 1, the figures in words, and whether it is what no thread uses (a grey bar).
-Row = collections.namedtuple("Row", "name note share figures outside", defaults=(False,))
+# core from 0 to 1, the figures in words, whether it is what no thread uses (a grey bar), and the thread's link.
+Row = collections.namedtuple("Row", "name note share figures outside link", defaults=(False, ""))
 
 
 def thread_row(thread, cores, note=""):
     used = "%.1f cores" % (thread.percent / 100) if thread.percent >= work.BUSY_PCT else "idle"
-    return Row(thread.title, note, thread.percent / 100 / cores, "%s · %s" % (used, fmt_memory(thread.rss)))
+    return Row(thread.title, note, thread.percent / 100 / cores, "%s · %s" % (used, fmt_memory(thread.rss)), link=thread.link)
 
 
 def outside_row(usage, cores):

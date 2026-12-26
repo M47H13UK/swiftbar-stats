@@ -57,7 +57,8 @@ Air M3, without). SwiftBar runs the plugins straight from here, so the working t
   page served on 127.0.0.1 only, with a key from `~/Library/Caches/swiftbar-pressure/web.json` (mode 600) in
   the item's link; a right click opens the native menu. The page shows the same card images; the larger view of
   what uses the CPU is the page's own, from plain rows (`dropdown.detail`) sent beside the cards. It may run a
-  click only from this Mac's own dropdown, found by its id; another Mac's lines never run anything here.
+  click only from this Mac's own dropdown, found by its id; another Mac's lines never run anything here. The one
+  thing another Mac's data opens here is a thread it lists, in T3 Code, by a link checked against `threads.LINK`.
   `web_page.html` is read on every page load: a change to it needs no restart, a change to `web.py` does.
   SwiftBar 2.1.1 puts its own "SwiftBar: pressure" bar above the page, and a click on the menu bar item while
   the pop-over is open loads it again instead of closing it: a click outside closes it.

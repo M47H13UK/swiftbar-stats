@@ -35,6 +35,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import threads
+
 CONFIG_FILE = os.path.expanduser("~/Library/Application Support/SwiftBar/data/peers.json")
 PEERS_DIR = os.path.expanduser("~/Library/Application Support/SwiftBar/data/peers")
 SELECT_DIR = os.path.expanduser("~/Library/Caches/swiftbar-pressure")   # no space: SwiftBar passes a click's path as is
@@ -117,9 +119,14 @@ def detail_rows(value):
     try:
         return [{"title": str(section["title"]), "side": str(section["side"]), "under": bool(section["under"]), "rows": [
             {"name": str(row["name"]), "note": str(row["note"]), "share": float(row["share"]), "figures": str(row["figures"]),
-             "outside": bool(row["outside"])} for row in section["rows"]]} for section in value] or None
-    except (TypeError, ValueError, KeyError):
+             "outside": bool(row["outside"]), "link": thread_link(row.get("link"))} for row in section["rows"]]} for section in value] or None
+    except (TypeError, ValueError, KeyError, AttributeError):
         return None
+
+
+def thread_link(value):
+    """A peer's link to one of its threads, or "" when it is not one: this Mac hands it to T3 Code."""
+    return value if isinstance(value, str) and threads.LINK.fullmatch(value) else ""
 
 
 # ----- the answering side -----

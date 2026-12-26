@@ -17,6 +17,7 @@ blocks, as plain rows the page writes as text:
   GET  /state?have=…          the tabs, and each Mac's blocks unless `have` says the page holds them
   POST /select?mac=…          show that Mac: touches its selection file, as the menu's tabs do
   POST /act?id=…              run a click of this Mac's dropdown, found by its id
+  POST /thread?mac=…&link=…   open a thread of that Mac's larger view in T3 Code here
 The port and the key are kept in a file only this user can read, so a page left open keeps working
 when the monitor restarts.
 """
@@ -35,6 +36,7 @@ import urllib.parse
 
 import cards
 import peers
+import threads
 
 HOST = "127.0.0.1"
 KEY_FILE = os.path.join(peers.SELECT_DIR, "web.json")
@@ -269,6 +271,11 @@ class Server:
         params = find_action(self.state()["bodies"].get(peers.THIS_MAC), wanted)
         return params is not None and not is_chart(params) and run_action(params)
 
+    def open_thread(self, key, link):
+        """Open a thread in this Mac's T3 Code: only one that Mac's larger view lists, only by this fixed command."""
+        listed = {row["link"] for section in self.state()["details"].get(key) or [] for row in section["rows"]}
+        return bool(link) and link in listed and run_action({"bash": "/usr/bin/open", "param1": threads.OPEN_URL + link})
+
     def select(self, key):
         if key not in {tab["key"] for tab in self.state()["tabs"]}:
             return False
@@ -309,6 +316,8 @@ class Server:
                     return self.reply(204 if server.select(one("mac")) else 404)
                 if method == "POST" and url.path == "/act":
                     return self.reply(204 if server.act(one("id")) else 404)
+                if method == "POST" and url.path == "/thread":
+                    return self.reply(204 if server.open_thread(one("mac"), one("link")) else 404)
                 return self.reply(404)
 
             def do_GET(self):

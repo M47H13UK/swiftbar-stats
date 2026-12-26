@@ -413,7 +413,7 @@ results += [check("the cards in their order", [section.split(" ")[0] + " " + sec
                   dropdown.use_points([{"t": 399.0 - 600}, {"t": 100.0, "cpu": 5.0, "gpu": 1}, {"t": 400.0, "cpu": 6.0}]), [(0.5, 5.0, 1), (1.0, 6.0, None)]),
             check("jobs: one drawing for their rows; the card opens its larger view in the page, Activity Monitor in the native menu", (sections[2].split("\n")[1], dropdown.ACTIVITY_MONITOR in sections[2], " more=true " in sections[2]),
                   ("| image=@using width=476 height=36", True, True)),
-            check("jobs: name, branch, share of every core, figures", dropdown.using_rows(reading), [("Tests", "checkout-flow", 2.8 / 18, "2.8 cores · 1.8 GB", False), ("iOS Simulator", "", 1.61 / 18, "1.6 cores · 500 MB", False)]),
+            check("jobs: name, branch, share of every core, figures", dropdown.using_rows(reading), [("Tests", "checkout-flow", 2.8 / 18, "2.8 cores · 1.8 GB", False, ""), ("iOS Simulator", "", 1.61 / 18, "1.6 cores · 500 MB", False, "")]),
             check("jobs: drawn again when a row changes", dropdown.drawers(reading)["@using"][0], (repr(dropdown.using_rows(reading)),)),
             check("no jobs read yet, or an old list: no card for them", [any(line.startswith("Using the CPU") for line in dropdown.lines(r)) for r in (made(jobs=None), made(jobs=[]), (setattr(fanned, "programs", fanned.programs._replace(up=up - p.JOBS_FRESH_S - 1)), fanned.reading())[1])], [False] * 3)]
 
@@ -513,6 +513,9 @@ running = work.parse_ps("""  1     0   0.0   100 /sbin/launchd
  41     1   3.0  4000 /usr/libexec/trustd
  50     1  60.0  5000 node server.mjs""")
 ids = {10: "main", 12: "main", 13: "main", 20: "helper", 21: "deep", 30: "idle", 50: "another T3"}
+threads.MACHINE_FILE = work_dir + "/environment-id"
+machine = "0a1b2c3d-0000-4000-8000-00000000000a"
+with open(threads.MACHINE_FILE, "w") as f: f.write(machine + "\n")
 used = threads.usage(running, own_id=ids.get, lookup=lambda found: threads.sidebar_threads(found, t3_database))
 labelled = subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(30)"], env={"T3CODE_THREAD_ID": "thread:1", "OTHER": "x"}, stdout=subprocess.PIPE)
 plain = subprocess.Popen(["/bin/sleep", "30"], env={"T3CODE_THREAD_ID": "thread:1"})
@@ -532,11 +535,13 @@ results += [check("threads: the id in a process's own environment; hidden for ma
             check("threads: no database, not one, or without T3's tables: no answer, and none is made", (
                 [threads.sidebar_threads(["main"], work_dir + name) for name in ("/none.sqlite", "/not-a-database", "/empty.sqlite")], os.path.exists(work_dir + "/none.sqlite")), ([None] * 3, False)),
             check("threads: CPU and memory over all of a thread's processes, what it runs busiest first, ended ones left out", used.threads,
-                  [threads.Thread("Checkout | flow", "Shop", 312.0, 5300 * 1024, ["Tests", "Typecheck"]), threads.Thread("Quiet", "Shop", 1.0, 3000 * 1024, [])]),
+                  [threads.Thread("Checkout | flow", "Shop", 312.0, 5300 * 1024, ["Tests", "Typecheck"], machine + "/main"), threads.Thread("Quiet", "Shop", 1.0, 3000 * 1024, [], machine + "/idle")]),
+            check("threads: a link to a thread, its id percent-encoded; none without this Mac's machine id, or with something else in its place",
+                  [threads.link("mcp:launch:a/b%3A", file) for file in (threads.MACHINE_FILE, work_dir + "/none", work_dir + "/not-a-database")], [machine + "/mcp%3Alaunch%3Aa%2Fb%253A", "", ""]),
             check("threads: the rest, a thread this T3 does not know included", ([job.name for job in used.others], used.others_percent), (["Google Chrome", "server.mjs"], 143.0)),
             check("threads: none running, or T3's database unread: no answer", (threads.usage(running, own_id=lambda pid: None), threads.usage(running, own_id=ids.get, lookup=lambda found: None)), (None, None)),
             check("the card names the busy threads and sums up the rest; an idle thread is left out", (shown(dropdown.using_lines(busy_reading)), dropdown.using_rows(busy_reading)),
-                  (["Threads using the CPU"], [("Checkout | flow", "", 3.12 / 8, "3.1 cores · 5 MB", False), ("Everything else", "Google Chrome, server.mjs", 1.43 / 8, "1.4 cores", True)])),
+                  (["Threads using the CPU"], [("Checkout | flow", "", 3.12 / 8, "3.1 cores · 5 MB", False, machine + "/main"), ("Everything else", "Google Chrome, server.mjs", 1.43 / 8, "1.4 cores", True, "")])),
             check("the card keeps to its rows with many threads", len(dropdown.using_rows(made(threads=used._replace(threads=used.threads[:1] * 9)))), dropdown.JOBS + 1),
             check("no thread busy, or no T3 Code: the card shows the jobs as before", [(shown(dropdown.using_lines(r)), dropdown.using_rows(r)[0].name) for r in (quiet_reading, dict(busy_reading, threads=None))],
                   [(["Using the CPU"], "Tests")] * 2),
@@ -548,6 +553,9 @@ results += [check("threads: the id in a process's own environment; hidden for ma
                    ("Processes", "by tool and branch", False, [("Tests", "", "1.9 cores · 3 MB"), ("Typecheck", "", "1.2 cores · 2 MB"), ("Google Chrome", "", "0.8 cores · 4 MB")])]),
             check("the larger view without T3 Code: the processes alone; before the first reading: none", ([section["title"] for section in dropdown.detail(dict(busy_reading, threads=None))], dropdown.detail(made(jobs=None))), (["Processes"], None)),
             check("the larger view reaches another Mac unchanged", peers.detail_rows(json.loads(json.dumps(dropdown.detail(busy_reading)))), dropdown.detail(busy_reading)),
+            check("another Mac's link is kept only when it names a thread and nothing more", [peers.thread_link(value) for value in (
+                machine + "/mcp%3Aa", None, "", 7, "https://x.example", machine, machine + "/a?prompt=x", machine + "/a b", machine + "/a/b", machine + "/-", "../" + machine + "/a", machine + "/a\n")],
+                  [machine + "/mcp%3Aa"] + [""] * 8 + [machine + "/-"] + [""] * 2),
             check("anything else from another Mac is no larger view", [peers.detail_rows(value) for value in (None, [], "text", [{"title": "x"}], [{"title": "x", "side": "", "under": True, "rows": [{"name": "a", "note": "", "share": "wide", "figures": "", "outside": False}]}])], [None] * 5)]
 
 # ---- the dropdown drawn as cards
@@ -1017,6 +1025,11 @@ def open_page(path, key=None, host=None, method="GET", in_address=None):
 first_page = open_page("/")
 version = json.loads(open_page("/state")[1])["views"]["this"]["v"]
 held = json.loads(open_page("/state?have=this:" + version)[1])["views"]
+ran_before = len(ran)
+opened_threads = [open_page("/thread?mac=%s&link=%s" % asked, method="POST")[0] for asked in (
+    ("this", machine + "/main"), ("this", machine + "/elsewhere"), ("0", machine + "/main"), ("9", machine + "/main"), ("this", ""))]
+opened_threads.append([(params["bash"], params["param1"]) for params in ran[ran_before:]])
+del ran[ran_before:]
 page_state["details"]["this"] = dropdown.detail(quiet_reading)
 detail_moved = json.loads(open_page("/state?have=this:" + version)[1])["views"]
 page_state["details"]["this"] = dropdown.detail(busy_reading)
@@ -1038,9 +1051,11 @@ results += [check("web: listens on 127.0.0.1 only", (bound, page_server.httpd.se
             check("web: the larger view comes with the cards, again when it alone changed; a Mac without one sends none",
                   (json.loads(open_page("/state")[1])["views"]["this"]["detail"] == dropdown.detail(busy_reading), "detail" in held["this"], detail_moved["this"].get("detail") == dropdown.detail(quiet_reading), held["0"]["detail"]), (True, False, True, None)),
             check("web: a tab click shows that Mac (its selection file); an unknown Mac is refused", selected, (204, True, 404)),
+            check("web: a thread the shown list has opens in T3 Code, by its link alone; one it has not, another Mac's under this name, or none, does not", opened_threads,
+                  [204, 404, 404, 404, 404, [("/usr/bin/open", "t3code://threads/" + machine + "/main")]]),
             check("web: a click runs this Mac's action; the chart's is the page's own", acted, (204, ["com.apple.ActivityMonitor"], 404)),
             check("web: the page's calls need the key in their header, not in the address (a sandboxed chart knows that one)",
-                  [open_page(path, method=method, in_address=True)[0] for path, method in (("/state", "GET"), ("/select?mac=0", "POST"), ("/act?id=" + monitor_id, "POST"))], [403] * 3),
+                  [open_page(path, method=method, in_address=True)[0] for path, method in (("/state", "GET"), ("/select?mac=0", "POST"), ("/act?id=" + monitor_id, "POST"), ("/thread?mac=this&link=" + machine + "/main", "POST"))], [403] * 4),
             check("web: a chart page runs sandboxed, without this server's origin", open_page("/chart?mac=this")[2].get("Content-Security-Policy"), "sandbox allow-scripts"),
             check("web: a Mac's chart page; an unknown Mac's, not found", charts_asked, ((200, b"<p>own chart</p>"), 404)),
             check("web: open while the page asks, closed OPEN_S after its last ask", (was_active, now_closed), (True, False)),
