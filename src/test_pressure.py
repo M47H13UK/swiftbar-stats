@@ -398,7 +398,7 @@ fanned.samples[-1]["load"] = 431.2
 reading = fanned.reading()
 lines = dropdown.lines(reading)                                       # the sections the cards are drawn from
 sections = "\n".join(lines).split("\n---\n")
-results += [check("the cards in their order", [section.split(" ")[0] + " " + section.split(" ")[1] for section in sections], ["Fully busy,", "CPU load", "Using the", "Last 48", "Battery 78%", "RAM pressure"]),
+results += [check("the cards in their order", [section.split(" ")[0] + " " + section.split(" ")[1] for section in sections], ["Fully busy,", "CPU load", "CPU and", "Last 48", "Battery 78%", "RAM pressure"]),
             check("CPU card: the load of the cores, what waits, Apple's watts; its columns, then the graph", (shown(lines[lines.index("---") + 1:])[0], [line.split()[1] for line in sections[1].split("\n")[1:]]),
                   ("CPU load 431 of 18 cores · 413 waiting · 53 W", ["image=@cpu", "image=@use"])),
             check("beside the columns: the fastest cores' speed, orange while they are busy but held back; the temperature; the faster fan", dropdown.cpu_facts(reading),
@@ -415,7 +415,7 @@ results += [check("the cards in their order", [section.split(" ")[0] + " " + sec
                   ("| image=@using width=476 height=36", True, True)),
             check("jobs: name, branch, share of every core, figures", dropdown.using_rows(reading), [("Tests", "checkout-flow", 2.8 / 18, "2.8 cores · 1.8 GB", False, ""), ("iOS Simulator", "", 1.61 / 18, "1.6 cores · 500 MB", False, "")]),
             check("jobs: drawn again when a row changes", dropdown.drawers(reading)["@using"][0], (repr(dropdown.using_rows(reading)),)),
-            check("no jobs read yet, or an old list: no card for them", [any(line.startswith("Using the CPU") for line in dropdown.lines(r)) for r in (made(jobs=None), made(jobs=[]), (setattr(fanned, "programs", fanned.programs._replace(up=up - p.JOBS_FRESH_S - 1)), fanned.reading())[1])], [False] * 3)]
+            check("no jobs read yet, or an old list: no card for them", [any(line.startswith("CPU and RAM by") for line in dropdown.lines(r)) for r in (made(jobs=None), made(jobs=[]), (setattr(fanned, "programs", fanned.programs._replace(up=up - p.JOBS_FRESH_S - 1)), fanned.reading())[1])], [False] * 3)]
 
 # ---- the top card: the worst thing first
 hot, low = {"heat": 2}, dict(unplugged, percent=14, wh=10.0)
@@ -541,17 +541,17 @@ results += [check("threads: the id in a process's own environment; hidden for ma
             check("threads: the rest, a thread this T3 does not know included", ([job.name for job in used.others], used.others_percent), (["Google Chrome", "server.mjs"], 143.0)),
             check("threads: none running, or T3's database unread: no answer", (threads.usage(running, own_id=lambda pid: None), threads.usage(running, own_id=ids.get, lookup=lambda found: None)), (None, None)),
             check("the card names the busy threads and sums up the rest; an idle thread is left out", (shown(dropdown.using_lines(busy_reading)), dropdown.using_rows(busy_reading)),
-                  (["Threads using the CPU"], [("Checkout | flow", "", 3.12 / 8, "3.1 cores · 5 MB", False, machine + "/main"), ("Everything else", "Google Chrome, server.mjs", 1.43 / 8, "1.4 cores", True, "")])),
+                  (["CPU and RAM by thread"], [("Checkout | flow", "", 3.12 / 8, "3.1 cores · 5 MB", False, machine + "/main"), ("Everything else", "Google Chrome, server.mjs", 1.43 / 8, "1.4 cores", True, "")])),
             check("the card keeps to its rows with many threads", len(dropdown.using_rows(made(threads=used._replace(threads=used.threads[:1] * 9)))), dropdown.JOBS + 1),
             check("no thread busy, or no T3 Code: the card shows the jobs as before", [(shown(dropdown.using_lines(r)), dropdown.using_rows(r)[0].name) for r in (quiet_reading, dict(busy_reading, threads=None))],
-                  [(["Using the CPU"], "Tests")] * 2),
+                  [(["CPU and RAM by job"], "Tests")] * 2),
             check("the top card names the busiest thread, or an app that uses more", [shown(dropdown.status_lines(r))[1] for r in (busy_reading, app_reading, quiet_reading)],
                   ["Busiest thread: Checkout ¦ flow · 3.1 cores", "Busiest job: Google Chrome · 9.0 cores", "Busiest job: Tests · 1.9 cores"]),
             check("the larger view: every thread with what it runs and its project, the rest, then the processes",
                   [(section["title"], section["side"], section["under"], [(row["name"], row["note"], row["figures"]) for row in section["rows"]][:3]) for section in dropdown.detail(busy_reading)],
-                  [("T3 Code threads", "1 busy · 1 idle", True, [("Checkout | flow", "Tests, Typecheck · Shop", "3.1 cores · 5 MB"), ("Quiet", "Shop", "idle · 3 MB"), ("Everything else", "Google Chrome, server.mjs", "1.4 cores")]),
-                   ("Processes", "by tool and branch", False, [("Tests", "", "1.9 cores · 3 MB"), ("Typecheck", "", "1.2 cores · 2 MB"), ("Google Chrome", "", "0.8 cores · 4 MB")])]),
-            check("the larger view without T3 Code: the processes alone; before the first reading: none", ([section["title"] for section in dropdown.detail(dict(busy_reading, threads=None))], dropdown.detail(made(jobs=None))), (["Processes"], None)),
+                  [("CPU and RAM by thread", "1 busy · 1 idle", True, [("Checkout | flow", "Tests, Typecheck · Shop", "3.1 cores · 5 MB"), ("Quiet", "Shop", "idle · 3 MB"), ("Everything else", "Google Chrome, server.mjs", "1.4 cores")]),
+                   ("CPU and RAM by process", "by tool and branch", False, [("Tests", "", "1.9 cores · 3 MB"), ("Typecheck", "", "1.2 cores · 2 MB"), ("Google Chrome", "", "0.8 cores · 4 MB")])]),
+            check("the larger view without T3 Code: the processes alone; before the first reading: none", ([section["title"] for section in dropdown.detail(dict(busy_reading, threads=None))], dropdown.detail(made(jobs=None))), (["CPU and RAM by process"], None)),
             check("the larger view reaches another Mac unchanged", peers.detail_rows(json.loads(json.dumps(dropdown.detail(busy_reading)))), dropdown.detail(busy_reading)),
             check("another Mac's link is kept only when it names a thread and nothing more", [peers.thread_link(value) for value in (
                 machine + "/mcp%3Aa", None, "", 7, "https://x.example", machine, machine + "/a?prompt=x", machine + "/a b", machine + "/a/b", machine + "/-", "../" + machine + "/a", machine + "/a\n")],
@@ -564,7 +564,7 @@ sample = ["Fans 2,500 rpm · 32% of max speed · heat fair | color=#30d158 size=
           "▁▂▃▄▅▆▇█  ▁ | font=Menlo size=12 trim=false color=#30d158", "Last 10 min · full bar = 18 cores | size=11 " + dropdown.MUTED, "---",
           "Last 48 hours · T3 did not freeze | size=13 " + dropdown.TEXT, "| image=@chart width=50 height=20 href=file:///x.html webview=true webvieww=640 webviewh=344",
           "When T3 freezes · last 7 days | " + dropdown.TEXT, "--Most freezes: none | size=13", "--Open data folder | href=file:///d/", "---",
-          "Using the CPU | size=13 " + dropdown.TEXT + " more=true " + dropdown.ACTIVITY_MONITOR, "| image=@cores width=100 height=30"]
+          "CPU and RAM by job | size=13 " + dropdown.TEXT + " more=true " + dropdown.ACTIVITY_MONITOR, "| image=@cores width=100 height=30"]
 drawings = []
 drawers = {"@cores": ((1,), lambda view, dark: drawings.append(("@cores", view.width, view.height)) or view.fill(0, 0, 20, 20, (255, 0, 0, 255))),
            "@chart": ((1,), lambda view, dark: drawings.append(("@chart", view.width, view.height)))}

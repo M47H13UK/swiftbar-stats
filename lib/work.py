@@ -1,4 +1,4 @@
-"""What the busy programs are working on, for the dropdown's "Using the CPU" card.
+"""What the busy programs are working on, for the dropdown's "CPU and RAM by job" card.
 
 `node ×25` or `java` says nothing about which job it is. Each busy process is named by the app it belongs
 to, or by the tool it runs (the script or class in its command line), and by the Git branch of the folder it

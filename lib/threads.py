@@ -1,4 +1,4 @@
-"""Which T3 Code thread uses the CPU, for the "Threads using the CPU" card and its larger view.
+"""Which T3 Code thread uses the CPU, for the "CPU and RAM by thread" card and its larger view.
 
 T3 Code puts a thread's id in the environment of each agent it starts, as T3CODE_THREAD_ID. Codex runs all its
 threads in one process, so there each command Codex runs carries it. What an agent starts inherits the id and

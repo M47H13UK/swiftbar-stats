@@ -66,14 +66,14 @@ THREADS_TIP = """The T3 Code threads using the most CPU,
 with the helpers each one started.
 
 • Bar: its share of all the cores
-• GB, MB: the memory it holds
+• GB, MB: the RAM it uses
 • Everything else: apps and macOS
 • Click for all threads and processes"""
 JOBS_TIP = """The jobs using the most CPU right now,
 with the branch each one works in.
 
 • Bar: its share of all the cores
-• GB, MB: the memory it holds
+• GB, MB: the RAM it uses
 • Click for more of them"""
 DAYS_TIP = """Last 48 hours. Click for a larger chart
 you can scroll back %d days.
@@ -227,7 +227,7 @@ def using_rows(reading):
 def using_lines(reading):
     """What uses the CPU. A click opens the larger view in the web page (more=true), Activity Monitor in the native menu."""
     rows = using_rows(reading)
-    heading, explained = ("Threads using the CPU", THREADS_TIP) if busy_threads(reading) else ("Using the CPU", JOBS_TIP)
+    heading, explained = ("CPU and RAM by thread", THREADS_TIP) if busy_threads(reading) else ("CPU and RAM by job", JOBS_TIP)
     return rows and ["%s | size=13 %s more=true%s %s" % (heading, TEXT, tip(explained), ACTIVITY_MONITOR),
                      drawing_line("@using", panels.using_size(rows))]
 
@@ -239,9 +239,9 @@ def detail(reading):
     if usage:
         busy = len(busy_threads(reading))
         rows = [thread_row(thread, cores, " · ".join(part for part in (", ".join(thread.runs), thread.project) if part)) for thread in usage.threads]
-        out.append({"title": "T3 Code threads", "side": "%d busy · %d idle" % (busy, len(rows) - busy), "under": True, "rows": rows + [outside_row(usage, cores)]})
+        out.append({"title": "CPU and RAM by thread", "side": "%d busy · %d idle" % (busy, len(rows) - busy), "under": True, "rows": rows + [outside_row(usage, cores)]})
     if jobs:
-        out.append({"title": "Processes", "side": "by tool and branch", "under": False, "rows": [job_row(job, cores) for job in jobs]})
+        out.append({"title": "CPU and RAM by process", "side": "by tool and branch", "under": False, "rows": [job_row(job, cores) for job in jobs]})
     return [dict(section, rows=[row._asdict() for row in section["rows"]]) for section in out] or None
 
 
